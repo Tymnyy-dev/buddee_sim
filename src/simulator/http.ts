@@ -3,6 +3,7 @@ import { once } from 'node:events'
 import { readFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { ReplayUpdate } from '../replay-api.js'
+import { acceptsKey, accessRequired, hasSession, sessionCookie } from './access.js'
 import { orderRange } from './database.js'
 import { parseTime, simulate, type ReplayConfig, type Run } from './replay.js'
 import { defaultEndpoint, replayKey } from './settings.js'
@@ -57,7 +58,58 @@ async function readConfig(request: IncomingMessage): Promise<ReplayConfig> {
   return { url, from, fromTime, speed, excludedDriverIds }
 }
 
+async function handleLogin(request: IncomingMessage, response: ServerResponse) {
+  const submitted = request.method === 'POST'
+  if (submitted) {
+    if (request.headers['sec-fetch-site'] === 'cross-site' ||
+        request.headers['content-type'] !== 'application/x-www-form-urlencoded') {
+      response.writeHead(403).end()
+      return
+    }
+    let body = ''
+    for await (const chunk of request) {
+      body += chunk
+      if (body.length > 1024) {
+        response.writeHead(413).end()
+        return
+      }
+    }
+    if (acceptsKey(new URLSearchParams(body).get('key') ?? '')) {
+      response.writeHead(303, {
+        Location: './',
+        'Set-Cookie': sessionCookie(),
+        'Cache-Control': 'no-store',
+      }).end()
+      return
+    }
+  }
+
+  const page = await readFile(new URL('../../src/web/login.html', import.meta.url), 'utf8')
+  response.writeHead(submitted ? 401 : 200, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+  }).end(submitted ? page.replace('<!-- login-error -->', '<p role="alert">Неверный ключ доступа.</p>') : page)
+}
+
 export async function handle(request: IncomingMessage, response: ServerResponse) {
+  if (accessRequired) {
+    response.setHeader('Cache-Control', 'no-store')
+    const path = request.url?.split('?', 1)[0]
+    if (path === '/login' && (request.method === 'GET' || request.method === 'POST')) {
+      await handleLogin(request, response)
+      return
+    }
+    if (!hasSession(request)) {
+      if (request.method === 'GET' && path === '/') {
+        response.writeHead(303, { Location: './login', 'Cache-Control': 'no-store' }).end()
+      } else {
+        response.writeHead(401, { 'Cache-Control': 'no-store' }).end()
+      }
+      return
+    }
+  }
+
   if (request.method === 'GET' && request.url === '/api/orders-range') {
     try {
       const range = await orderRange()

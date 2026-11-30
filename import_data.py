@@ -161,7 +161,8 @@ def main():
     parser.add_argument("--schema", default="buddee")
     parser.add_argument("--psql-command", default=shlex.join([
         "docker", "compose", "--project-directory", str(project_dir),
-        "exec", "-T", "postgres", "psql", "-U", "buddee", "-d", "buddee_sim",
+        "exec", "-T", "postgres", "sh", "-ec",
+        'PGPASSWORD="$SIM_DB_PASSWORD" exec psql -h 127.0.0.1 -U "$SIM_DB_USER" -d buddee_sim',
     ]), help="psql invocation, with connection options if needed")
     args = parser.parse_args()
     if not re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", args.schema):

@@ -87,7 +87,7 @@ form.addEventListener('submit', async event => {
   setStatus('Выполняется')
 
   try {
-    const response = await fetch('/api/run', {
+    const response = await fetch('./api/run', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(config),
@@ -155,7 +155,7 @@ async function controlRun(action: 'pause' | 'resume', button: HTMLButtonElement)
   const body = resume ? JSON.stringify({ speed: speed.valueAsNumber }) : undefined
   if (resume) speedSettings.disabled = true
   try {
-    const response = await fetch(`/api/run/${current.id}/${action}`, {
+    const response = await fetch(`./api/run/${current.id}/${action}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal: current.controller.signal,
@@ -182,7 +182,7 @@ async function responseError(response: Response) {
 
 async function loadRange() {
   try {
-    const response = await fetch('/api/orders-range')
+    const response = await fetch('./api/orders-range')
     if (!response.ok) throw await responseError(response)
     const data: OrdersRange = await response.json()
     if (data.first === null) {

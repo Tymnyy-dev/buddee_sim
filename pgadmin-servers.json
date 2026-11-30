@@ -1,12 +1,21 @@
 {
   "Servers": {
     "1": {
-      "Name": "Buddee PostgreSQL",
-      "Group": "Servers",
+      "Name": "Buddee Simulator",
+      "Group": "Buddee PostgreSQL",
       "Host": "postgres",
       "Port": 5432,
       "MaintenanceDB": "buddee_sim",
-      "Username": "buddee",
+      "Username": "buddee_sim",
+      "SSLMode": "prefer"
+    },
+    "2": {
+      "Name": "Buddee Backend",
+      "Group": "Buddee PostgreSQL",
+      "Host": "postgres",
+      "Port": 5432,
+      "MaintenanceDB": "buddee",
+      "Username": "buddee_backend",
       "SSLMode": "prefer"
     }
   }

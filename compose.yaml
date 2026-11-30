@@ -5,7 +5,7 @@ services:
     environment:
       REPLAY_DRIVER_KEY: "${REPLAY_DRIVER_KEY:-}"
       BACKEND_WS_URL: "${BACKEND_WS_URL:-ws://backend:8080/ws}"
-      REPLAY_DATABASE_URL: "${REPLAY_DATABASE_URL:-postgresql://buddee:${POSTGRES_PASSWORD:-buddee_local}@postgres:5432/buddee_sim}"
+      REPLAY_DATABASE_URL: "postgresql://${DB_USER:-buddee_sim}:${DB_PASSWORD:?Set DB_PASSWORD in .env}@postgres:5432/buddee_sim"
       REPLAY_SCHEMA: "${REPLAY_SCHEMA:-buddee}"
     ports:
       - "127.0.0.1:${SIM_PORT:-8090}:8090"
@@ -13,24 +13,27 @@ services:
       postgres:
         condition: service_healthy
     networks:
-      - default
-      - backend
+      - buddee
 
   postgres:
     image: postgres:17
     environment:
       POSTGRES_DB: buddee_sim
-      POSTGRES_USER: buddee
-      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-buddee_local}"
+      POSTGRES_USER: "${POSTGRES_USER:-buddee_admin}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}"
+      SIM_DB_USER: "${DB_USER:-buddee_sim}"
+      SIM_DB_PASSWORD: "${DB_PASSWORD:?Set DB_PASSWORD in .env}"
     ports:
       - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD", "pg_isready", "-U", "buddee", "-d", "buddee_sim"]
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-d", "buddee_sim"]
       interval: 5s
       timeout: 3s
       retries: 10
+    networks:
+      - buddee
 
   pgadmin:
     image: dpage/pgadmin4
@@ -46,12 +49,13 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+    networks:
+      - buddee
 
 volumes:
   postgres_data:
   pgadmin_data:
 
 networks:
-  backend:
-    external: true
-    name: "${BACKEND_NETWORK:-buddee_backend_default}"
+  buddee:
+    name: "${BUDDEE_NETWORK:-buddee_shared}"
