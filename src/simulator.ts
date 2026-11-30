@@ -1,18 +1,64 @@
 import { createHmac, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { readFile } from 'node:fs/promises'
-import { createServer } from 'node:http'
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { performance } from 'node:perf_hooks'
 import { setTimeout as delay } from 'node:timers/promises'
 import pg from 'pg'
-import WebSocket from 'ws'
+import WebSocket, { type ClientOptions, type RawData } from 'ws'
+import type { OrderDates, OrdersRange, ReplayUpdate } from './replay-api.js'
 
-const runs = new Map()
+interface Run {
+  speed: number
+  pauseRequested: boolean
+  changed: AbortController
+}
 
-const assets = new Map([
-  ['/', ['index.html', 'text/html']],
-  ['/app.js', ['app.js', 'text/javascript']],
-  ['/style.css', ['style.css', 'text/css']],
+interface ReplayConfig {
+  url: URL
+  from: string
+  fromTime: number
+  speed: number
+  excludedDriverIds: string[]
+}
+
+interface ReplayEvent {
+  kind: 'create' | 'assign' | 'complete' | 'cancel' | 'respond' | 'shiftStart' | 'shiftEnd'
+  key?: string
+  id: string | null
+  time: string
+  pickup: string | null
+  destination: string | null
+  price: number | null
+  driver?: string | null
+  shift?: string | null
+  fare?: number | null
+  last?: boolean | null
+}
+
+interface BackendMessage {
+  type: string
+  requestId?: string
+  actor?: { role: string; id: string }
+  orderId?: string
+  code?: string
+  message?: string
+}
+
+type BackendCommand =
+  | { type: 'order.create'; pickup: string; destination: string; price: number }
+  | { type: 'order.respond'; orderId?: string; decision: 'accept' | 'counter'; price?: number | null }
+  | { type: 'order.select'; orderId?: string; driverId: string; price?: number | null }
+  | { type: 'order.cancel' | 'order.complete'; orderId?: string }
+
+type Publish = (event: ReplayUpdate) => Promise<void>
+
+const runs = new Map<string, Run>()
+
+const assets = new Map<string, [string, string]>([
+  ['/', ['../src/web/index.html', 'text/html']],
+  ['/app.js', ['./web/app.js', 'text/javascript']],
+  ['/style.css', ['../src/web/style.css', 'text/css']],
 ])
 
 const schema = process.env.REPLAY_SCHEMA ?? 'buddee'
@@ -33,15 +79,19 @@ if (replayKey && !/^[a-f0-9]{64}$/.test(replayKey)) {
   throw new Error('REPLAY_DRIVER_KEY must be a 32-byte lowercase hex key')
 }
 
-function parseTime(value) {
+function errorMessage(error: unknown) {
+  return error instanceof Error ? error.message : String(error)
+}
+
+function parseTime(value: unknown) {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/.test(value)) return NaN
   // PostgreSQL source timestamps have no timezone. UTC arithmetic preserves their wall-clock values.
   const time = Date.parse(value + 'Z')
   return Number.isFinite(time) && new Date(time).toISOString().slice(0, 19) === value ? time : NaN
 }
 
-async function orderRange() {
-  const { rows: [range] } = await database.query(`
+async function orderRange(): Promise<OrdersRange> {
+  const { rows: [range] } = await database.query<OrderDates>(`
     SELECT to_char(min(created_ts), 'YYYY-MM-DD"T"HH24:MI:SS') AS first,
            to_char(max(created_ts), 'YYYY-MM-DD"T"HH24:MI:SS') AS last
     FROM ${table}
@@ -49,9 +99,9 @@ async function orderRange() {
   return { ...range, endpoint: defaultEndpoint, replayDrivers: Boolean(replayKey) }
 }
 
-async function* replayEvents(from, excludedDriverIds, signal) {
+async function* replayEvents(from: string, excludedDriverIds: string[], signal: AbortSignal) {
   const client = await database.connect()
-  let releaseError
+  let releaseError: Error | undefined
   try {
     signal.throwIfAborted()
     await client.query('BEGIN READ ONLY')
@@ -111,7 +161,7 @@ async function* replayEvents(from, excludedDriverIds, signal) {
       ORDER BY created_ts, row_id`}
     `, replayKey ? [from, excludedDriverIds] : [from])
     while (!signal.aborted) {
-      const { rows } = await client.query('FETCH FORWARD 256 FROM replay_orders')
+      const { rows } = await client.query<ReplayEvent>('FETCH FORWARD 256 FROM replay_orders')
       if (!rows.length) return
       yield* rows
     }
@@ -119,13 +169,13 @@ async function* replayEvents(from, excludedDriverIds, signal) {
     try {
       await client.query('ROLLBACK')
     } catch (error) {
-      releaseError = error
+      releaseError = error instanceof Error ? error : new Error(String(error))
     }
     client.release(releaseError)
   }
 }
 
-async function readJson(request) {
+async function readJson(request: IncomingMessage): Promise<Record<string, unknown>> {
   let body = ''
   for await (const chunk of request) {
     body += chunk
@@ -135,15 +185,15 @@ async function readJson(request) {
   return body ? JSON.parse(body) : {}
 }
 
-function validateSpeed(speed) {
+function validateSpeed(speed: unknown): asserts speed is number {
   if (typeof speed !== 'number' || !Number.isFinite(speed) || (speed !== 0 && (speed < 1 || speed > 10000))) {
     throw new Error('Скорость должна быть от 1 до 10000 или 0 для запуска без пауз')
   }
 }
 
-async function readConfig(request) {
+async function readConfig(request: IncomingMessage): Promise<ReplayConfig> {
   const { endpoint, from, speed, excludeDrivers = '' } = await readJson(request)
-  const url = new URL(endpoint)
+  const url = new URL(String(endpoint))
   if (!['ws:', 'wss:'].includes(url.protocol) || url.username || url.password || url.hash) {
     throw new Error('Укажите корректный адрес ws:// или wss://')
   }
@@ -151,7 +201,7 @@ async function readConfig(request) {
     throw new Error('Для воспроизведения назначений используйте адрес из BACKEND_WS_URL')
   }
   const fromTime = parseTime(from)
-  if (!Number.isFinite(fromTime)) throw new Error('Укажите дату и время начала')
+  if (typeof from !== 'string' || !Number.isFinite(fromTime)) throw new Error('Укажите дату и время начала')
   validateSpeed(speed)
 
   if (typeof excludeDrivers !== 'string') throw new Error('Укажите ID водителей текстом')
@@ -163,29 +213,29 @@ async function readConfig(request) {
   return { url, from, fromTime, speed, excludedDriverIds }
 }
 
-function nextMessage(socket, predicate, signal) {
-  return new Promise((resolve, reject) => {
+function nextMessage(socket: WebSocket, predicate: (message: BackendMessage) => boolean, signal: AbortSignal) {
+  return new Promise<BackendMessage>((resolve, reject) => {
     const timeout = setTimeout(() => finish(new Error('Сервер не ответил за 10 секунд')), 10000)
     const abort = () => finish(signal.reason)
     const closed = () => finish(new Error('WebSocket закрыт'))
-    const failed = error => finish(new Error(`Ошибка соединения WebSocket: ${error.message}`))
-    const received = data => {
+    const failed = (error: Error) => finish(new Error(`Ошибка соединения WebSocket: ${error.message}`))
+    const received = (data: RawData) => {
       try {
-        const message = JSON.parse(data.toString())
+        const message: BackendMessage = JSON.parse(data.toString())
         if (predicate(message)) finish(null, message)
       } catch (error) {
         finish(error)
       }
     }
 
-    function finish(error, message) {
+    function finish(error: unknown, message?: BackendMessage) {
       clearTimeout(timeout)
       signal.removeEventListener('abort', abort)
       socket.off('message', received)
       socket.off('close', closed)
       socket.off('error', failed)
-      if (error) reject(error)
-      else resolve(message)
+      if (message) resolve(message)
+      else reject(error)
     }
 
     socket.on('message', received)
@@ -196,7 +246,7 @@ function nextMessage(socket, predicate, signal) {
   })
 }
 
-function openSocket(url, options = {}) {
+function openSocket(url: URL, options: ClientOptions = {}) {
   const socket = new WebSocket(url, {
     handshakeTimeout: 10000,
     maxPayload: 4 * 1024 * 1024,
@@ -206,7 +256,7 @@ function openSocket(url, options = {}) {
   return socket
 }
 
-async function sendCommand(socket, command, signal, onSend) {
+async function sendCommand(socket: WebSocket, command: BackendCommand, signal: AbortSignal, onSend?: () => Promise<void>) {
   signal.throwIfAborted()
   if (socket.readyState !== WebSocket.OPEN) throw new Error('WebSocket закрыт')
   const requestId = randomUUID()
@@ -219,8 +269,9 @@ async function sendCommand(socket, command, signal, onSend) {
   return reply
 }
 
-async function driverCommand(url, driverId, command, signal) {
+async function driverCommand(url: URL, driverId: string, command: BackendCommand, signal: AbortSignal) {
   signal.throwIfAborted()
+  if (!replayKey) throw new Error('REPLAY_DRIVER_KEY is missing')
   const signature = createHmac('sha256', Buffer.from(replayKey, 'hex')).update(driverId).digest('hex')
   const socket = openSocket(url, { headers: { Authorization: `Bearer ${driverId}_${signature}` } })
   try {
@@ -234,7 +285,7 @@ async function driverCommand(url, driverId, command, signal) {
   }
 }
 
-async function simulate(config, run, publish, signal) {
+async function simulate(config: ReplayConfig, run: Run, publish: Publish, signal: AbortSignal) {
   const socket = openSocket(config.url)
   const cancel = () => socket.terminate()
   signal.addEventListener('abort', cancel, { once: true })
@@ -248,8 +299,8 @@ async function simulate(config, run, publish, signal) {
     let rejected = 0
     let assigned = 0
     let assignmentRejected = 0
-    const replayed = new Map()
-    const activeShifts = new Set()
+    const replayed = new Map<string | undefined, { orderId?: string; assigned: boolean }>()
+    const activeShifts = new Set<string>()
     let startedAt
     let anchorPosition = config.fromTime
     let position = anchorPosition
@@ -261,7 +312,7 @@ async function simulate(config, run, publish, signal) {
       const shiftEvent = kind === 'shiftStart' || kind === 'shiftEnd'
       if (!shiftEvent) {
         if (!id || !Number.isFinite(timeMs) || !pickup || !destination ||
-            !Number.isInteger(price) || price < 1) {
+            price === null || !Number.isInteger(price) || price < 1) {
           throw new Error(`Некорректные данные заказа ${id ?? 'без ID'} в PostgreSQL`)
         }
         if (kind !== 'create' && !replayed.has(key)) continue
@@ -316,8 +367,8 @@ async function simulate(config, run, publish, signal) {
         continue
       }
 
-      if (kind === 'create') {
-        const command = {
+      if (kind === 'create' && price !== null) {
+        const command: Extract<BackendCommand, { type: 'order.create' }> = {
           type: 'order.create', pickup: `Зона ${pickup}`, destination: `Зона ${destination}`, price,
         }
         const reply = await sendCommand(socket, command, signal, () => publish({
@@ -334,6 +385,7 @@ async function simulate(config, run, publish, signal) {
       }
 
       const order = replayed.get(key)
+      if (!order || kind === 'create') continue
       const { orderId } = order
       if (last) replayed.delete(key)
       if (kind === 'complete' && !order.assigned) continue
@@ -392,27 +444,27 @@ async function simulate(config, run, publish, signal) {
   }
 }
 
-async function handle(request, response) {
+async function handle(request: IncomingMessage, response: ServerResponse) {
   if (request.method === 'GET' && request.url === '/api/orders-range') {
     try {
       const range = await orderRange()
       response.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify(range))
     } catch (error) {
       response.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' })
-        .end(JSON.stringify({ message: `Не удалось прочитать заказы из PostgreSQL: ${error.message}` }))
+        .end(JSON.stringify({ message: `Не удалось прочитать заказы из PostgreSQL: ${errorMessage(error)}` }))
     }
     return
   }
 
-  const asset = assets.get(request.url)
+  const asset = assets.get(request.url ?? '')
   if (request.method === 'GET' && asset) {
     const [file, contentType] = asset
-    const body = await readFile(new URL(`./web/${file}`, import.meta.url))
+    const body = await readFile(new URL(file, import.meta.url))
     response.writeHead(200, { 'Content-Type': `${contentType}; charset=utf-8` }).end(body)
     return
   }
 
-  const control = /^\/api\/run\/([a-f0-9-]{36})\/(pause|resume)$/.exec(request.url)
+  const control = /^\/api\/run\/([a-f0-9-]{36})\/(pause|resume)$/.exec(request.url ?? '')
   if (request.method !== 'POST' || (request.url !== '/api/run' && !control)) {
     response.writeHead(404).end()
     return
@@ -425,14 +477,14 @@ async function handle(request, response) {
 
   if (control) {
     const [, runId, action] = control
-    let speed
+    let speed: unknown
     if (action === 'resume') {
       try {
         ({ speed } = await readJson(request))
         if (speed !== undefined) validateSpeed(speed)
       } catch (error) {
         response.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' })
-          .end(JSON.stringify({ message: error.message }))
+          .end(JSON.stringify({ message: errorMessage(error) }))
         return
       }
     }
@@ -443,7 +495,7 @@ async function handle(request, response) {
     }
     const pause = action === 'pause'
     if (pause !== run.pauseRequested) {
-      if (!pause && speed !== undefined) run.speed = speed
+      if (!pause && typeof speed === 'number') run.speed = speed
       run.pauseRequested = pause
       const previous = run.changed
       run.changed = new AbortController()
@@ -460,7 +512,7 @@ async function handle(request, response) {
     config = await readConfig(request)
   } catch (error) {
     response.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' })
-      .end(JSON.stringify({ message: error.message }))
+      .end(JSON.stringify({ message: errorMessage(error) }))
     return
   }
 
@@ -475,7 +527,7 @@ async function handle(request, response) {
   })
   response.flushHeaders()
 
-  async function publish(event) {
+  async function publish(event: ReplayUpdate) {
     controller.signal.throwIfAborted()
     if (!response.write(JSON.stringify(event) + '\n')) {
       await once(response, 'drain', { signal: controller.signal })
@@ -485,7 +537,7 @@ async function handle(request, response) {
   try {
     await simulate(config, run, publish, controller.signal)
   } catch (error) {
-    if (!controller.signal.aborted) response.write(JSON.stringify({ event: 'error', message: error.message }) + '\n')
+    if (!controller.signal.aborted) response.write(JSON.stringify({ event: 'error', message: errorMessage(error) }) + '\n')
   } finally {
     runs.delete(runId)
     response.end()

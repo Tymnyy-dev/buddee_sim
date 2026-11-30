@@ -1,30 +1,51 @@
-const form = document.querySelector('#config')
-const settings = document.querySelector('#settings')
-const speedSettings = document.querySelector('#speed-settings')
-const speed = form.elements.speed
-const start = document.querySelector('#start')
-const range = document.querySelector('#range')
-const pause = document.querySelector('#pause')
-const stop = document.querySelector('#stop')
-const journal = document.querySelector('#journal')
-const status = document.querySelector('#status')
-const empty = document.querySelector('#empty')
-const counters = Object.fromEntries(['sent', 'accepted', 'assigned', 'rejected', 'activeShifts'].map(id =>
-  [id, document.getElementById(id)]))
-const labels = {
+import type { Counter, OrdersRange, ReplayUpdate } from '../replay-api.js'
+
+function element<T extends HTMLElement>(selector: string): T {
+  const match = document.querySelector<T>(selector)
+  if (!match) throw new Error(`Элемент ${selector} не найден`)
+  return match
+}
+
+function errorMessage(error: unknown) {
+  return error instanceof Error ? error.message : String(error)
+}
+
+interface Run {
+  controller: AbortController
+  id?: string | null
+  paused?: boolean
+}
+
+const form = element<HTMLFormElement>('#config')
+const settings = element<HTMLFieldSetElement>('#settings')
+const speedSettings = element<HTMLFieldSetElement>('#speed-settings')
+const speed = element<HTMLInputElement>('#config [name="speed"]')
+const endpoint = element<HTMLInputElement>('#config [name="endpoint"]')
+const fromInput = element<HTMLInputElement>('#config [name="from"]')
+const excludeDrivers = element<HTMLTextAreaElement>('#config [name="excludeDrivers"]')
+const start = element<HTMLButtonElement>('#start')
+const range = element('#range')
+const pause = element<HTMLButtonElement>('#pause')
+const stop = element<HTMLButtonElement>('#stop')
+const journal = element('#journal')
+const status = element('#status')
+const empty = element('#empty')
+const counterNames: Counter[] = ['sent', 'accepted', 'assigned', 'rejected', 'activeShifts']
+const counters = new Map(counterNames.map(name => [name, element(`#${name}`)]))
+const labels: Record<ReplayUpdate['event'], string> = {
   connection: 'WS', send: 'Команда', ack: 'Ответ', rejected: 'Отклонён',
   shiftStart: 'Начало смены', shiftEnd: 'Конец смены',
   respond: 'Отклик водителя', assigned: 'Назначен', actionRejected: 'Отказ бэкенда', complete: 'Поездка завершена',
   paused: 'Пауза', resumed: 'Продолжение', cancel: 'Заказ отменён', done: 'Итог', error: 'Ошибка', stop: 'Стоп',
 }
-let run
+let run: Run | undefined
 
-function setStatus(message, state = '') {
+function setStatus(message: string, state = '') {
   status.textContent = message
   status.dataset.state = state
 }
 
-function append({ event, message, time: sourceTime }) {
+function append({ event, message, time: sourceTime }: ReplayUpdate) {
   const follow = journal.scrollHeight - journal.scrollTop - journal.clientHeight < 24
   const line = document.createElement('li')
   const time = document.createElement('time')
@@ -35,7 +56,7 @@ function append({ event, message, time: sourceTime }) {
   line.append(time, '  ', label, '  ', message)
   empty.hidden = true
   journal.append(line)
-  if (journal.childElementCount > 500) journal.firstElementChild.remove()
+  if (journal.childElementCount > 500) journal.firstElementChild?.remove()
   if (follow) journal.scrollTop = journal.scrollHeight
 }
 
@@ -45,16 +66,16 @@ form.addEventListener('submit', async event => {
     if (run.paused) await controlRun('resume', start)
     return
   }
-  const fields = new FormData(form)
-  const from = fields.get('from')
+  const from = fromInput.value
   const config = {
-    endpoint: fields.get('endpoint').trim(),
+    endpoint: endpoint.value.trim(),
     from: from.length === 16 ? from + ':00' : from,
     speed: speed.valueAsNumber,
-    excludeDrivers: fields.get('excludeDrivers') ?? '',
+    excludeDrivers: excludeDrivers.disabled ? '' : excludeDrivers.value,
   }
   const controller = new AbortController()
-  run = { controller }
+  const current: Run = { controller }
+  run = current
   const { signal } = controller
   settings.disabled = true
   speedSettings.disabled = true
@@ -62,7 +83,7 @@ form.addEventListener('submit', async event => {
   stop.hidden = true
   journal.replaceChildren()
   empty.hidden = false
-  for (const counter of Object.values(counters)) counter.textContent = '0'
+  for (const counter of counters.values()) counter.textContent = '0'
   setStatus('Выполняется')
 
   try {
@@ -73,32 +94,32 @@ form.addEventListener('submit', async event => {
       signal,
     })
     if (!response.ok) {
-      const payload = await response.json().catch(() => ({}))
-      throw new Error(payload.message ?? `HTTP ${response.status}`)
+      throw await responseError(response)
     }
 
-    run.id = response.headers.get('X-Replay-Run')
-    pause.disabled = !run.id
+    current.id = response.headers.get('X-Replay-Run')
+    pause.disabled = !current.id
+    if (!response.body) throw new Error('Поток событий прервался')
     let pending = ''
     let finished = false
     for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
       const lines = (pending + chunk).split('\n')
-      pending = lines.pop()
+      pending = lines.pop() ?? ''
       for (const line of lines) {
-        const update = JSON.parse(line)
+        const update: ReplayUpdate = JSON.parse(line)
         append(update)
-        for (const [field, counter] of Object.entries(counters)) {
-          if (Number.isInteger(update[field])) counter.textContent = update[field]
+        for (const [field, counter] of counters) {
+          if (Number.isInteger(update[field])) counter.textContent = String(update[field])
         }
         if (update.event === 'paused' || update.event === 'resumed') {
-          run.paused = update.event === 'paused'
-          speedSettings.disabled = !run.paused
-          if (update.event === 'resumed' && update.speed !== undefined) speed.value = update.speed
-          start.textContent = run.paused ? 'Продолжить' : 'Запустить'
-          start.disabled = !run.paused
-          pause.disabled = run.paused
-          stop.hidden = !run.paused
-          setStatus(run.paused ? `Пауза · ${update.time.replace('T', ' ')}` : 'Выполняется')
+          current.paused = update.event === 'paused'
+          speedSettings.disabled = !current.paused
+          if (update.event === 'resumed' && update.speed !== undefined) speed.value = String(update.speed)
+          start.textContent = current.paused ? 'Продолжить' : 'Запустить'
+          start.disabled = !current.paused
+          pause.disabled = current.paused
+          stop.hidden = !current.paused
+          setStatus(current.paused ? `Пауза · ${update.time.replace('T', ' ')}` : 'Выполняется')
         }
         if (update.event === 'done' || update.event === 'error') {
           finished = true
@@ -113,7 +134,7 @@ form.addEventListener('submit', async event => {
       append({ event: 'stop', message: 'Запуск остановлен. Созданные заказы остались на бэкенде.' })
     } else {
       setStatus('Ошибка', 'error')
-      append({ event: 'error', message: error.message })
+      append({ event: 'error', message: errorMessage(error) })
     }
   } finally {
     run = undefined
@@ -126,7 +147,7 @@ form.addEventListener('submit', async event => {
   }
 })
 
-async function controlRun(action, button) {
+async function controlRun(action: 'pause' | 'resume', button: HTMLButtonElement) {
   const current = run
   if (!current?.id || button.disabled) return
   button.disabled = true
@@ -141,12 +162,11 @@ async function controlRun(action, button) {
       body,
     })
     if (!response.ok) {
-      const payload = await response.json().catch(() => ({}))
-      throw new Error(payload.message ?? `HTTP ${response.status}`)
+      throw await responseError(response)
     }
   } catch (error) {
     if (current !== run || current.controller.signal.aborted) return
-    append({ event: 'error', message: error.message })
+    append({ event: 'error', message: errorMessage(error) })
     button.disabled = false
     if (resume) speedSettings.disabled = false
   }
@@ -155,31 +175,36 @@ async function controlRun(action, button) {
 pause.addEventListener('click', () => controlRun('pause', pause))
 stop.addEventListener('click', () => run?.controller.abort())
 
+async function responseError(response: Response) {
+  const payload: { message?: string } = await response.json().catch(() => ({}))
+  return new Error(payload.message ?? `HTTP ${response.status}`)
+}
+
 async function loadRange() {
   try {
     const response = await fetch('/api/orders-range')
-    const data = await response.json()
-    if (!response.ok) throw new Error(data.message ?? `HTTP ${response.status}`)
-    if (!data.first) {
+    if (!response.ok) throw await responseError(response)
+    const data: OrdersRange = await response.json()
+    if (data.first === null) {
       range.textContent = 'В PostgreSQL пока нет заказов.'
       setStatus('Нет данных')
       return
     }
-    form.elements.endpoint.value = data.endpoint
-    form.elements.endpoint.readOnly = data.replayDrivers
-    form.elements.excludeDrivers.disabled = !data.replayDrivers
+    endpoint.value = data.endpoint
+    endpoint.readOnly = data.replayDrivers
+    excludeDrivers.disabled = !data.replayDrivers
     if (!data.replayDrivers) {
-      document.querySelector('#exclude-drivers-hint').textContent =
+      element('#exclude-drivers-hint').textContent =
         'Назначения выключены. Задайте одинаковый REPLAY_DRIVER_KEY в обоих Compose-проектах.'
     }
-    form.elements.from.value = data.first
+    fromInput.value = data.first
     range.textContent = `Данные с ${data.first.replace('T', ' ')} по ${data.last.replace('T', ' ')}. Используется время из базы.`
     settings.disabled = false
     speedSettings.disabled = false
     start.disabled = false
     setStatus('Готово к запуску')
   } catch (error) {
-    range.textContent = error.message
+    range.textContent = errorMessage(error)
     setStatus('Ошибка загрузки', 'error')
   }
 }
