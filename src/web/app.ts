@@ -1,3 +1,4 @@
+import { refreshDatasets } from './datasets.js'
 import type { Counter, OrdersRange, ReplayUpdate } from '../replay-api.js'
 
 function element<T extends HTMLElement>(selector: string): T {
@@ -17,6 +18,7 @@ interface Run {
 }
 
 const form = element<HTMLFormElement>('#config')
+const dataset = element<HTMLSelectElement>('#dataset')
 const settings = element<HTMLFieldSetElement>('#settings')
 const speedSettings = element<HTMLFieldSetElement>('#speed-settings')
 const speed = element<HTMLInputElement>('#config [name="speed"]')
@@ -69,6 +71,7 @@ form.addEventListener('submit', async event => {
   const from = fromInput.value
   const config = {
     endpoint: endpoint.value.trim(),
+    dataset: dataset.value,
     from: from.length === 16 ? from + ':00' : from,
     speed: speed.valueAsNumber,
     excludeDrivers: excludeDrivers.disabled ? '' : excludeDrivers.value,
@@ -77,6 +80,7 @@ form.addEventListener('submit', async event => {
   const current: Run = { controller }
   run = current
   const { signal } = controller
+  dataset.disabled = true
   settings.disabled = true
   speedSettings.disabled = true
   start.disabled = true
@@ -140,9 +144,14 @@ form.addEventListener('submit', async event => {
     run = undefined
     start.textContent = 'Запустить'
     pause.disabled = true
-    settings.disabled = false
-    speedSettings.disabled = false
-    start.disabled = false
+    dataset.disabled = false
+    if (config.dataset !== dataset.value) {
+      void loadRange()
+    } else {
+      settings.disabled = false
+      speedSettings.disabled = false
+      start.disabled = false
+    }
     stop.hidden = true
   }
 })
@@ -180,11 +189,19 @@ async function responseError(response: Response) {
   return new Error(payload.message ?? `HTTP ${response.status}`)
 }
 
+let rangeRequest: AbortController | undefined
 async function loadRange() {
+  rangeRequest?.abort()
+  rangeRequest = new AbortController()
+  const { signal } = rangeRequest
+  settings.disabled = speedSettings.disabled = start.disabled = true
+  range.textContent = 'Читаем диапазон дат из PostgreSQL…'
+  const query = dataset.value ? '?' + new URLSearchParams({ dataset: dataset.value }) : ''
   try {
-    const response = await fetch('./api/orders-range')
+    const response = await fetch('./api/orders-range' + query, { signal })
     if (!response.ok) throw await responseError(response)
     const data: OrdersRange = await response.json()
+    if (signal.aborted) return
     if (data.first === null) {
       range.textContent = 'В PostgreSQL пока нет заказов.'
       setStatus('Нет данных')
@@ -197,6 +214,8 @@ async function loadRange() {
       element('#exclude-drivers-hint').textContent =
         'Назначения выключены. Задайте одинаковый REPLAY_DRIVER_KEY в обоих Compose-проектах.'
     }
+    fromInput.min = dataset.value ? data.first : ''
+    fromInput.max = dataset.value ? data.last : ''
     fromInput.value = data.first
     range.textContent = `Данные с ${data.first.replace('T', ' ')} по ${data.last.replace('T', ' ')}. Используется время из базы.`
     settings.disabled = false
@@ -204,9 +223,16 @@ async function loadRange() {
     start.disabled = false
     setStatus('Готово к запуску')
   } catch (error) {
+    if (signal.aborted) return
     range.textContent = errorMessage(error)
     setStatus('Ошибка загрузки', 'error')
   }
 }
 
-loadRange()
+dataset.addEventListener('change', () => { if (!run) void loadRange() })
+void refreshDatasets().catch(error => {
+  const section = element('#dataset-manager')
+  section.hidden = false
+  element('#dataset-status').textContent = errorMessage(error)
+})
+void loadRange()

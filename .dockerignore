@@ -5,3 +5,4 @@
 !tsconfig.json
 !src/
 !src/**
+!import_data.py

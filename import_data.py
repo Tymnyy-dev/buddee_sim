@@ -125,7 +125,7 @@ def stream_table(output, table, path, header):
     return count
 
 
-def import_data(command, schema, files):
+def import_data(command, schema, files, replay_reader=None):
     with subprocess.Popen(
         [*command, "-X", "-v", "ON_ERROR_STOP=1", "-f", "-"],
         stdin=subprocess.PIPE, text=True, encoding="utf-8", bufsize=1024 * 1024,
@@ -145,7 +145,22 @@ def import_data(command, schema, files):
                     for columns in indexes:
                         output.write(f"CREATE INDEX ON {table} ({columns});\n")
                     output.write(f"ANALYZE {table};\n")
-                output.write(EVENTS + "\nCOMMIT;\n")
+                output.write(EVENTS)
+                if replay_reader:
+                    output.write("""
+                        DO $$
+                        BEGIN
+                          IF NOT EXISTS (SELECT 1 FROM orders WHERE isfinite(created_ts)) THEN
+                            RAISE EXCEPTION 'orders.csv: no orders with a valid creation timestamp';
+                          END IF;
+                          IF EXISTS (SELECT 1 FROM orders WHERE NOT isfinite(created_ts)) THEN
+                            RAISE EXCEPTION 'orders.csv: infinite creation timestamp';
+                          END IF;
+                        END $$;
+                    """)
+                    output.write(f'GRANT USAGE ON SCHEMA "{schema}" TO "{replay_reader}";\n'
+                                 f'GRANT SELECT ON ALL TABLES IN SCHEMA "{schema}" TO "{replay_reader}";\n')
+                output.write("\nCOMMIT;\n")
         except BrokenPipeError as error:
             process.wait()
             raise RuntimeError("psql closed the input. See the PostgreSQL or Docker error above.") from error
@@ -164,6 +179,7 @@ def main():
         "exec", "-T", "postgres", "sh", "-ec",
         'PGPASSWORD="$SIM_DB_PASSWORD" exec psql -h 127.0.0.1 -U "$SIM_DB_USER" -d buddee_sim',
     ]), help="psql invocation, with connection options if needed")
+    parser.add_argument("--replay-reader", help="Grant read access and validate a complete replay dataset")
     args = parser.parse_args()
     if not re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", args.schema):
         parser.error("--schema must be a lowercase PostgreSQL identifier of at most 63 characters")
@@ -171,7 +187,14 @@ def main():
         command = shlex.split(args.psql_command)
         if not command:
             raise ValueError("--psql-command is empty")
-        counts = import_data(command, args.schema, discover(args.data_dir))
+        files = discover(args.data_dir)
+        if args.replay_reader:
+            if not re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", args.replay_reader):
+                raise ValueError("Invalid replay reader role")
+            missing = set(TABLES) - files.keys()
+            if missing:
+                raise ValueError("Missing CSV files: " + ", ".join(sorted(missing)))
+        counts = import_data(command, args.schema, files, args.replay_reader)
     except (OSError, ValueError, csv.Error, RuntimeError) as error:
         print(error, file=sys.stderr)
         return 1

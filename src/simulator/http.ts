@@ -2,9 +2,13 @@ import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { readFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { datasetFiles, type DatasetFile } from '../web/dataset-api.js'
 import type { ReplayUpdate } from '../replay-api.js'
 import { acceptsKey, accessRequired, hasSession, sessionCookie } from './access.js'
 import { orderRange } from './database.js'
+import {
+  createDataset, DatasetError, deleteDataset, leaseDataset, listDatasets, startImport, uploadPart, uploadsEnabled,
+} from './datasets.js'
 import { parseTime, simulate, type ReplayConfig, type Run } from './replay.js'
 import { defaultEndpoint, replayKey } from './settings.js'
 
@@ -12,6 +16,8 @@ const runs = new Map<string, Run>()
 
 const assets = new Map<string, [string, string]>([
   ['/', ['../../src/web/index.html', 'text/html']],
+  ['/dataset-api.js', ['../web/dataset-api.js', 'text/javascript']],
+  ['/datasets.js', ['../web/datasets.js', 'text/javascript']],
   ['/app.js', ['../web/app.js', 'text/javascript']],
   ['/style.css', ['../../src/web/style.css', 'text/css']],
 ])
@@ -36,8 +42,7 @@ function validateSpeed(speed: unknown): asserts speed is number {
   }
 }
 
-async function readConfig(request: IncomingMessage): Promise<ReplayConfig> {
-  const { endpoint, from, speed, excludeDrivers = '' } = await readJson(request)
+function readConfig({ endpoint, from, speed, excludeDrivers = '' }: Record<string, unknown>): ReplayConfig {
   const url = new URL(String(endpoint))
   if (!['ws:', 'wss:'].includes(url.protocol) || url.username || url.password || url.hash) {
     throw new Error('Укажите корректный адрес ws:// или wss://')
@@ -92,10 +97,53 @@ async function handleLogin(request: IncomingMessage, response: ServerResponse) {
   }).end(submitted ? page.replace('<!-- login-error -->', '<p role="alert">Неверный ключ доступа.</p>') : page)
 }
 
+function json(response: ServerResponse, status: number, data: unknown) {
+  response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify(data))
+}
+
+async function handleDatasets(request: IncomingMessage, response: ServerResponse, path: string) {
+  if (request.headers['sec-fetch-site'] === 'cross-site') {
+    response.writeHead(403).end()
+    return
+  }
+  const match = /^\/api\/datasets\/([a-f0-9]{32})(?:\/([^/]+))?$/.exec(path)
+  const [, id, action] = match ?? []
+  try {
+    if (path === '/api/datasets' && request.method === 'GET') {
+      json(response, 200, { enabled: uploadsEnabled, datasets: await listDatasets() })
+    } else if (path === '/api/datasets' && request.method === 'POST' &&
+        request.headers['content-type'] === 'application/json') {
+      let input
+      try {
+        input = await readJson(request)
+      } catch {
+        throw new DatasetError(400, 'Некорректное описание набора')
+      }
+      if (!input || typeof input !== 'object') throw new DatasetError(400, 'Некорректное описание набора')
+      json(response, 201, await createDataset(input))
+    } else if (id && action === 'import' && request.method === 'POST') {
+      json(response, 202, await startImport(id))
+    } else if (id && !action && request.method === 'DELETE') {
+      await deleteDataset(id)
+      response.writeHead(204).end()
+    } else if (id && request.method === 'PUT' && datasetFiles.includes(action as DatasetFile)) {
+      json(response, 200, await uploadPart(id, action as DatasetFile, request))
+    } else {
+      response.writeHead(404).end()
+    }
+  } catch (error) {
+    if (!(error instanceof DatasetError)) console.error('Dataset request:', error)
+    if (!response.destroyed) json(response, error instanceof DatasetError ? error.status : 500, {
+      message: error instanceof DatasetError ? error.message : 'Не удалось обработать набор',
+    })
+  }
+}
+
 export async function handle(request: IncomingMessage, response: ServerResponse) {
+  const url = new URL(request.url ?? '/', 'http://localhost')
+  const path = url.pathname
   if (accessRequired) {
     response.setHeader('Cache-Control', 'no-store')
-    const path = request.url?.split('?', 1)[0]
     if (path === '/login' && (request.method === 'GET' || request.method === 'POST')) {
       await handleLogin(request, response)
       return
@@ -110,18 +158,28 @@ export async function handle(request: IncomingMessage, response: ServerResponse)
     }
   }
 
-  if (request.method === 'GET' && request.url === '/api/orders-range') {
+  if (path === '/api/datasets' || path.startsWith('/api/datasets/')) {
+    await handleDatasets(request, response, path)
+    return
+  }
+  if (request.method === 'GET' && path === '/api/orders-range') {
+    let lease: Awaited<ReturnType<typeof leaseDataset>> | undefined
     try {
-      const range = await orderRange()
+      const id = url.searchParams.get('dataset')
+      if (id) lease = await leaseDataset(id)
+      const range = await orderRange(lease?.schema)
       response.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' }).end(JSON.stringify(range))
     } catch (error) {
-      response.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' })
-        .end(JSON.stringify({ message: `Не удалось прочитать заказы из PostgreSQL: ${errorMessage(error)}` }))
+      json(response, error instanceof DatasetError ? error.status : 500, {
+        message: error instanceof DatasetError ? error.message : `Не удалось прочитать заказы из PostgreSQL: ${errorMessage(error)}`,
+      })
+    } finally {
+      lease?.release()
     }
     return
   }
 
-  const asset = assets.get(request.url ?? '')
+  const asset = assets.get(path)
   if (request.method === 'GET' && asset) {
     const [file, contentType] = asset
     const body = await readFile(new URL(file, import.meta.url))
@@ -129,8 +187,8 @@ export async function handle(request: IncomingMessage, response: ServerResponse)
     return
   }
 
-  const control = /^\/api\/run\/([a-f0-9-]{36})\/(pause|resume)$/.exec(request.url ?? '')
-  if (request.method !== 'POST' || (request.url !== '/api/run' && !control)) {
+  const control = /^\/api\/run\/([a-f0-9-]{36})\/(pause|resume)$/.exec(path)
+  if (request.method !== 'POST' || (path !== '/api/run' && !control)) {
     response.writeHead(404).end()
     return
   }
@@ -173,15 +231,24 @@ export async function handle(request: IncomingMessage, response: ServerResponse)
   const controller = new AbortController()
   response.once('close', () => controller.abort())
   let config
+  let lease: Awaited<ReturnType<typeof leaseDataset>> | undefined
   try {
-    config = await readConfig(request)
+    const input = await readJson(request)
+    config = readConfig(input)
+    if (input.dataset !== undefined && input.dataset !== '') {
+      if (typeof input.dataset !== 'string') throw new DatasetError(400, 'Некорректный набор')
+      lease = await leaseDataset(input.dataset)
+      config.datasetSchema = lease.schema
+    }
   } catch (error) {
-    response.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' })
-      .end(JSON.stringify({ message: errorMessage(error) }))
+    json(response, error instanceof DatasetError ? error.status : 400, { message: errorMessage(error) })
     return
   }
 
-  if (controller.signal.aborted) return
+  if (controller.signal.aborted) {
+    lease?.release()
+    return
+  }
   const runId = randomUUID()
   const run = { speed: config.speed, pauseRequested: false, changed: new AbortController() }
   runs.set(runId, run)
@@ -205,6 +272,7 @@ export async function handle(request: IncomingMessage, response: ServerResponse)
     if (!controller.signal.aborted) response.write(JSON.stringify({ event: 'error', message: errorMessage(error) }) + '\n')
   } finally {
     runs.delete(runId)
+    lease?.release()
     response.end()
   }
 }

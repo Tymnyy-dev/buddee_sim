@@ -18,6 +18,7 @@ export interface ReplayConfig {
   fromTime: number
   speed: number
   excludedDriverIds: string[]
+  datasetSchema?: string
 }
 
 type Publish = (event: ReplayUpdate) => Promise<void>
@@ -49,7 +50,7 @@ export async function simulate(config: ReplayConfig, run: Run, publish: Publish,
     let anchorPosition = config.fromTime
     let position = anchorPosition
 
-    for await (const event of replayEvents(config.from, config.excludedDriverIds, signal)) {
+    for await (const event of replayEvents(config.from, config.excludedDriverIds, signal, config.datasetSchema)) {
       signal.throwIfAborted()
       const { key, id, time, kind, pickup, destination, price, driver, shift, fare, last } = event
       const timeMs = parseTime(time)

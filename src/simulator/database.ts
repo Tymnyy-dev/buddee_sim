@@ -16,11 +16,8 @@ interface ReplayEvent {
   last?: boolean | null
 }
 
-const schema = process.env.REPLAY_SCHEMA ?? 'buddee'
-if (!/^[a-z_][a-z0-9_]{0,62}$/.test(schema)) throw new Error('Invalid REPLAY_SCHEMA')
-const table = `"${schema}".orders`
-const bids = `"${schema}".bids`
-const shifts = `"${schema}".shifts`
+const defaultSchema = process.env.REPLAY_SCHEMA ?? 'buddee'
+if (!/^[a-z_][a-z0-9_]{0,62}$/.test(defaultSchema)) throw new Error('Invalid REPLAY_SCHEMA')
 const database = new pg.Pool({
   connectionString: process.env.REPLAY_DATABASE_URL,
   connectionTimeoutMillis: 5000,
@@ -28,7 +25,8 @@ const database = new pg.Pool({
 })
 database.on('error', error => console.error('Replay database:', error.message))
 
-export async function orderRange(): Promise<OrdersRange> {
+export async function orderRange(schema = defaultSchema): Promise<OrdersRange> {
+  const table = `"${schema}".orders`
   const { rows: [range] } = await database.query<OrderDates>(`
     SELECT to_char(min(created_ts), 'YYYY-MM-DD"T"HH24:MI:SS') AS first,
            to_char(max(created_ts), 'YYYY-MM-DD"T"HH24:MI:SS') AS last
@@ -37,7 +35,10 @@ export async function orderRange(): Promise<OrdersRange> {
   return { ...range, endpoint: defaultEndpoint, replayDrivers: Boolean(replayKey) }
 }
 
-export async function* replayEvents(from: string, excludedDriverIds: string[], signal: AbortSignal) {
+export async function* replayEvents(from: string, excludedDriverIds: string[], signal: AbortSignal, schema = defaultSchema) {
+  const table = `"${schema}".orders`
+  const bids = `"${schema}".bids`
+  const shifts = `"${schema}".shifts`
   const client = await database.connect()
   let releaseError: Error | undefined
   try {

@@ -6,9 +6,13 @@ services:
       REPLAY_DRIVER_KEY: "${REPLAY_DRIVER_KEY:-}"
       BACKEND_WS_URL: "${BACKEND_WS_URL:-ws://backend:8080/ws}"
       REPLAY_DATABASE_URL: "postgresql://${DB_USER:-buddee_sim}:${DB_PASSWORD:?Set DB_PASSWORD in .env}@postgres:5432/buddee_sim"
+      DATASET_IMPORT_DATABASE_URL: "${DATASET_IMPORT_DATABASE_URL:-}"
+      DATASET_REPLAY_READER: "${DB_USER:-buddee_sim}"
       REPLAY_SCHEMA: "${REPLAY_SCHEMA:-buddee}"
     ports:
       - "127.0.0.1:${SIM_PORT:-8090}:8090"
+    volumes:
+      - dataset_uploads:/var/lib/buddee-datasets
     depends_on:
       postgres:
         condition: service_healthy
@@ -53,6 +57,7 @@ services:
       - buddee
 
 volumes:
+  dataset_uploads:
   postgres_data:
   pgadmin_data:
 

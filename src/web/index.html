@@ -12,9 +12,24 @@
   <main class="wrap">
     <h1>Воспроизведение заказов</h1>
     <p class="intro">Отправка заказов из PostgreSQL в Buddee Backend по WebSocket.</p>
+    <details id="dataset-manager" class="panel dataset-manager" hidden>
+      <summary>Наборы данных</summary>
+      <form id="dataset-upload">
+        <label>Название набора<input id="dataset-name" maxlength="100" required></label>
+        <label>Семь CSV из папки data<input id="dataset-files" type="file" accept=".csv,text/csv" multiple required></label>
+        <div class="actions">
+          <button id="dataset-submit">Загрузить и импортировать</button>
+          <button id="dataset-cancel" class="secondary" type="button" hidden>Прервать загрузку</button>
+        </div>
+        <progress id="dataset-progress" aria-label="Загрузка CSV" hidden></progress>
+      </form>
+      <p id="dataset-status" class="hint" role="status"></p>
+      <ul id="datasets"></ul>
+    </details>
     <div class="layout">
       <form id="config" class="panel">
         <h2>Настройки запуска</h2>
+        <label id="dataset-picker" hidden>Набор данных<select id="dataset"><option value="">Текущая история</option></select></label>
         <fieldset id="settings" disabled>
           <label>Адрес WebSocket<input name="endpoint" required spellcheck="false"></label>
           <label>Отправлять с<input name="from" type="datetime-local" step="1" required></label>

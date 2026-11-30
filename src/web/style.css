@@ -23,7 +23,7 @@ h1 { font-size: clamp(2rem, 5vw, 3rem); letter-spacing: -.045em; margin: 0; }
 h2 { margin: 0; font-size: 1.15rem; }
 fieldset { border: 0; padding: 0; margin: 18px 0 0; min-width: 0; }
 label { display: grid; gap: 7px; margin-bottom: 15px; font-size: .9rem; font-weight: 600; }
-input, textarea { width: 100%; min-width: 0; padding: 10px; background: #0d1420; color: inherit; border: 1px solid var(--line); border-radius: 8px; font: .875rem ui-monospace, monospace; }
+input, textarea, select { width: 100%; min-width: 0; padding: 10px; background: #0d1420; color: inherit; border: 1px solid var(--line); border-radius: 8px; font: .875rem ui-monospace, monospace; }
 textarea { resize: vertical; }
 .hint { font-size: .875rem; color: var(--muted); line-height: 1.5; }
 .actions, .panel-head { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
@@ -49,3 +49,12 @@ li strong { color: var(--accent); }
   .layout { grid-template-columns: 1fr; }
   main { padding-block: 24px; }
 }
+
+.dataset-manager { margin-bottom: 20px; }
+.dataset-manager summary { cursor: pointer; font-weight: 650; }
+#dataset-upload, #dataset-picker { margin-top: 16px; }
+#dataset-upload progress { width: 100%; margin-top: 14px; }
+#datasets { list-style: none; padding: 0; margin: 0; }
+#datasets button { margin: 4px; }
+#datasets small { white-space: pre-wrap; overflow-wrap: anywhere; }
+[hidden] { display: none !important; }
