@@ -46,8 +46,8 @@ interface BackendMessage {
 }
 
 type BackendCommand =
-  | { type: 'order.create'; pickup: string; destination: string; price: number }
-  | { type: 'order.respond'; orderId?: string; decision: 'accept' | 'counter'; price?: number | null }
+  | { type: 'order.create'; pickup: string; destination: string; price: number; replayAt: string }
+  | { type: 'order.respond'; orderId?: string; decision: 'accept' | 'counter'; price?: number | null; replayAt: string }
   | { type: 'order.select'; orderId?: string; driverId: string; price?: number | null }
   | { type: 'order.cancel' | 'order.complete'; orderId?: string }
 
@@ -370,6 +370,7 @@ async function simulate(config: ReplayConfig, run: Run, publish: Publish, signal
       if (kind === 'create' && price !== null) {
         const command: Extract<BackendCommand, { type: 'order.create' }> = {
           type: 'order.create', pickup: `Зона ${pickup}`, destination: `Зона ${destination}`, price,
+          replayAt: new Date(timeMs).toISOString(),
         }
         const reply = await sendCommand(socket, command, signal, () => publish({
           event: 'send', time, sent: ++sent,
@@ -402,6 +403,7 @@ async function simulate(config: ReplayConfig, run: Run, publish: Publish, signal
       if (kind === 'respond') {
         reply = await driverCommand(config.url, driverId, {
           type: 'order.respond', orderId, decision: fare === price ? 'accept' : 'counter', price: fare,
+          replayAt: new Date(timeMs).toISOString(),
         }, signal)
       } else if (kind === 'assign') {
         reply = await sendCommand(socket, { type: 'order.select', orderId, driverId, price: fare }, signal)
