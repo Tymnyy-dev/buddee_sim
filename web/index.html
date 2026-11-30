@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Buddee Simulator</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="top"><div class="wrap"><strong>buddee<span>.</span></strong><span class="product">Simulator</span></div></header>
+  <main class="wrap">
+    <h1>Воспроизведение заказов</h1>
+    <p class="intro">Отправка заказов из PostgreSQL в Buddee Backend по WebSocket.</p>
+    <div class="layout">
+      <form id="config" class="panel">
+        <h2>Настройки запуска</h2>
+        <fieldset id="settings" disabled>
+          <label>Адрес WebSocket<input name="endpoint" required spellcheck="false"></label>
+          <label>Отправлять с<input name="from" type="datetime-local" step="1" required></label>
+          <p class="hint" id="range" role="status">Читаем диапазон дат из PostgreSQL…</p>
+          <label>Исключить водителей по ID
+            <textarea name="excludeDrivers" rows="2" spellcheck="false" aria-describedby="exclude-drivers-hint" disabled></textarea>
+          </label>
+          <p class="hint" id="exclude-drivers-hint">Перечислите ID через запятую, пробел или с новой строки.</p>
+        </fieldset>
+        <fieldset id="speed-settings" disabled>
+          <label>Скорость воспроизведения<input name="speed" type="number" min="0" max="10000" step="1" value="60" required></label>
+          <p class="hint">1 — исходные интервалы, 60 — в 60 раз быстрее, 0 — без пауз.</p>
+        </fieldset>
+        <div class="actions">
+          <button id="start" disabled>Запустить</button>
+          <button id="pause" class="secondary" type="button" disabled>Пауза</button>
+          <button id="stop" class="secondary" type="button" hidden>Завершить</button>
+        </div>
+      </form>
+      <section class="panel monitor" aria-labelledby="monitor-title">
+        <div class="panel-head"><h2 id="monitor-title">Журнал симуляции</h2><span id="status" role="status">Подготовка</span></div>
+        <dl class="stats">
+          <div><dt>Отправлено</dt><dd id="sent">0</dd></div>
+          <div><dt>Создано</dt><dd id="accepted">0</dd></div>
+          <div><dt>Назначено водителям</dt><dd id="assigned">0</dd></div>
+          <div><dt>Отклонено</dt><dd id="rejected">0</dd></div>
+          <div><dt>Активные смены</dt><dd id="activeShifts">0</dd></div>
+        </dl>
+        <ol id="journal" tabindex="0" aria-label="События симуляции"></ol>
+        <p id="empty" class="hint">Здесь появятся отправленные заказы и ответы бэкенда.</p>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

@@ -1,0 +1,57 @@
+services:
+  simulator:
+    profiles: [replay]
+    build: .
+    environment:
+      REPLAY_DRIVER_KEY: "${REPLAY_DRIVER_KEY:-}"
+      BACKEND_WS_URL: "${BACKEND_WS_URL:-ws://backend:8080/ws}"
+      REPLAY_DATABASE_URL: "${REPLAY_DATABASE_URL:-postgresql://buddee:${POSTGRES_PASSWORD:-buddee_local}@postgres:5432/buddee_sim}"
+      REPLAY_SCHEMA: "${REPLAY_SCHEMA:-buddee}"
+    ports:
+      - "127.0.0.1:${SIM_PORT:-8090}:8090"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - default
+      - backend
+
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: buddee_sim
+      POSTGRES_USER: buddee
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-buddee_local}"
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "buddee", "-d", "buddee_sim"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  pgadmin:
+    image: dpage/pgadmin4
+    environment:
+      PGADMIN_DEFAULT_EMAIL: "${PGADMIN_DEFAULT_EMAIL:-admin@buddee.dev}"
+      PGADMIN_DEFAULT_PASSWORD: "${PGADMIN_DEFAULT_PASSWORD:-buddee_pgadmin_local}"
+      PGADMIN_DISABLE_POSTFIX: "1"
+    ports:
+      - "127.0.0.1:5050:80"
+    volumes:
+      - pgadmin_data:/var/lib/pgadmin
+      - ./pgadmin-servers.json:/pgadmin4/servers.json:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
+  pgadmin_data:
+
+networks:
+  backend:
+    external: true
+    name: "${BACKEND_NETWORK:-buddee_backend_default}"
