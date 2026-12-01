@@ -377,12 +377,11 @@ export async function handle(
   const controller = new AbortController();
 
   let config;
-  let runInBackground = false;
   let lease: Awaited<ReturnType<typeof leaseDataset>> | undefined;
   try {
     const input = await readJson(request);
     config = readConfig(input);
-    runInBackground = input.background === true;
+    config.background = input.background === true;
     if (input.dataset !== undefined && input.dataset !== '') {
       if (typeof input.dataset !== 'string') {
         throw new DatasetError(400, 'Некорректный набор');
@@ -409,7 +408,7 @@ export async function handle(
     changed: new AbortController(),
   };
   runs.set(runId, run);
-  if (runInBackground) {
+  if (config.background) {
     const snapshot: BackgroundReplay = {
       offset: 0,
       events: [],

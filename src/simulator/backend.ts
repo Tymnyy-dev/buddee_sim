@@ -35,6 +35,18 @@ export type BackendCommand =
     }
   | {type: 'order.cancel' | 'order.complete'; orderId?: string};
 
+/** Indicates a transport failure before a command could be sent. */
+export class SocketConnectionError extends Error {}
+
+/** Describes a closed socket, including the peer's close code when available. */
+export function socketClosed(socket?: WebSocket) {
+  return new SocketConnectionError(
+    (socket && socketFailures.get(socket)) ?? 'WebSocket закрыт',
+  );
+}
+
+const socketFailures = new WeakMap<WebSocket, string>();
+
 /** Waits for the next matching backend message until timeout or abort. */
 export function nextMessage(
   socket: WebSocket,
@@ -43,17 +55,19 @@ export function nextMessage(
 ) {
   return new Promise<BackendMessage>((resolve, reject) => {
     const timeout = setTimeout(
-      () => finish(new Error('Сервер не ответил за 10 секунд')),
+      () => finish(new SocketConnectionError('Сервер не ответил за 10 секунд')),
       10000,
     );
     function abort() {
       finish(signal.reason);
     }
     function closed() {
-      finish(new Error('WebSocket закрыт'));
+      finish(socketClosed(socket));
     }
     function failed(error: Error) {
-      finish(new Error(`Ошибка соединения WebSocket: ${error.message}`));
+      finish(new SocketConnectionError(
+        `Ошибка соединения WebSocket: ${error.message}`,
+      ));
     }
 
     function received(data: RawData) {
@@ -97,8 +111,14 @@ export function openSocket(url: URL, options: ClientOptions = {}) {
     maxPayload: 4 * 1024 * 1024,
     ...options,
   });
-  socket.on('error', () => {
-    // Keep the socket's error event handled between per-command listeners.
+  socket.on('error', (error: Error) => {
+    socketFailures.set(socket, `Ошибка соединения WebSocket: ${error.message}`);
+  });
+  socket.once('close', (code: number, reason: Buffer) => {
+    if (!socketFailures.has(socket)) {
+      const detail = reason.length ? `: ${reason.toString()}` : '';
+      socketFailures.set(socket, `WebSocket закрыт (код ${code})${detail}`);
+    }
   });
   return socket;
 }
@@ -112,7 +132,7 @@ export async function sendCommand(
 ) {
   signal.throwIfAborted();
   if (socket.readyState !== WebSocket.OPEN) {
-    throw new Error('WebSocket закрыт');
+    throw socketClosed(socket);
   }
   const requestId = randomUUID();
   const result = nextMessage(
@@ -121,7 +141,14 @@ export async function sendCommand(
       message.requestId === requestId &&
       ['ack', 'error'].includes(message.type),
     signal,
-  );
+  ).catch(error => {
+    signal.throwIfAborted();
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(
+      `${command.type} (${requestId}): результат неизвестен. ${message}`,
+      {cause: error},
+    );
+  });
   socket.send(JSON.stringify({...command, requestId}), error => {
     if (error) {
       socket.terminate();
