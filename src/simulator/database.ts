@@ -1,52 +1,79 @@
-import pg from 'pg'
-import type { OrderDates, OrdersRange } from '../replay-api.js'
-import { defaultEndpoint, replayKey } from './settings.js'
+import {Pool} from 'pg';
+import type {OrderDates, OrdersRange} from '../replay_api.js';
+import {DEFAULT_ENDPOINT, REPLAY_KEY} from './settings.js';
 
 interface ReplayEvent {
-  kind: 'create' | 'assign' | 'complete' | 'cancel' | 'respond' | 'shiftStart' | 'shiftEnd'
-  key?: string
-  id: string | null
-  time: string
-  pickup: string | null
-  destination: string | null
-  price: number | null
-  driver?: string | null
-  shift?: string | null
-  fare?: number | null
-  last?: boolean | null
+  kind:
+    | 'create'
+    | 'assign'
+    | 'complete'
+    | 'cancel'
+    | 'respond'
+    | 'shiftStart'
+    | 'shiftEnd';
+  key?: string;
+  id: string | null;
+  time: string;
+  pickup: string | null;
+  destination: string | null;
+  price: number | null;
+  driver?: string | null;
+  shift?: string | null;
+  fare?: number | null;
+  last?: boolean | null;
 }
 
-const defaultSchema = process.env.REPLAY_SCHEMA ?? 'buddee'
-if (!/^[a-z_][a-z0-9_]{0,62}$/.test(defaultSchema)) throw new Error('Invalid REPLAY_SCHEMA')
-const database = new pg.Pool({
+const DEFAULT_SCHEMA = process.env.REPLAY_SCHEMA ?? 'buddee';
+if (!/^[a-z_][a-z0-9_]{0,62}$/.test(DEFAULT_SCHEMA)) {
+  throw new Error('Invalid REPLAY_SCHEMA');
+}
+const database = new Pool({
   connectionString: process.env.REPLAY_DATABASE_URL,
   connectionTimeoutMillis: 5000,
   statement_timeout: 120000,
-})
-database.on('error', error => console.error('Replay database:', error.message))
+});
+database.on('error', error => console.error('Replay database:', error.message));
 
-export async function orderRange(schema = defaultSchema): Promise<OrdersRange> {
-  const table = `"${schema}".orders`
-  const { rows: [range] } = await database.query<OrderDates>(`
+/** Reads the first and last historical order timestamps. */
+export async function orderRange(
+  schema = DEFAULT_SCHEMA,
+): Promise<OrdersRange> {
+  const table = `"${schema}".orders`;
+  const {
+    rows: [range],
+  } = await database.query<OrderDates>(`
     SELECT to_char(min(created_ts), 'YYYY-MM-DD"T"HH24:MI:SS') AS first,
            to_char(max(created_ts), 'YYYY-MM-DD"T"HH24:MI:SS') AS last
     FROM ${table}
-  `)
-  return { ...range, endpoint: defaultEndpoint, replayDrivers: Boolean(replayKey) }
+  `);
+  return {
+    ...range,
+    endpoint: DEFAULT_ENDPOINT,
+    replayDrivers: Boolean(REPLAY_KEY),
+  };
 }
 
-export async function* replayEvents(from: string, excludedDriverIds: string[], signal: AbortSignal, schema = defaultSchema) {
-  const table = `"${schema}".orders`
-  const bids = `"${schema}".bids`
-  const shifts = `"${schema}".shifts`
-  const client = await database.connect()
-  let releaseError: Error | undefined
+/** Streams historical events in batches from a read-only cursor. */
+export async function* replayEvents(
+  from: string,
+  excludedDriverIds: string[],
+  signal: AbortSignal,
+  schema = DEFAULT_SCHEMA,
+) {
+  const table = `"${schema}".orders`;
+  const bids = `"${schema}".bids`;
+  const shifts = `"${schema}".shifts`;
+  const client = await database.connect();
+  let releaseError: Error | undefined;
   try {
-    signal.throwIfAborted()
-    await client.query('BEGIN READ ONLY')
-    await client.query(`
+    signal.throwIfAborted();
+    await client.query('BEGIN READ ONLY');
+    await client.query(
+      `
       DECLARE replay_orders NO SCROLL CURSOR FOR
-      ${replayKey ? `SELECT timeline.*, to_char(ts, 'YYYY-MM-DD"T"HH24:MI:SS') AS time
+      ${
+        REPLAY_KEY
+          ? `SELECT timeline.*, to_char(ts, 'YYYY-MM-DD"T"HH24:MI:SS') AS time
       FROM (
       SELECT o.row_id AS key, o.order_id AS id, e.ts, e.kind,
              o.from_zone AS pickup, o.to_zone AS destination, o.passenger_price AS price,
@@ -91,25 +118,33 @@ export async function* replayEvents(from: string, excludedDriverIds: string[], s
       WHERE s.shift_end >= $1::timestamp AND s.shift_end >= s.shift_start
         AND s.shift_id IS NOT NULL AND s.driver_id <> ALL($2::bigint[])
       ) timeline
-      ORDER BY ts, priority, key, sequence` : `
+      ORDER BY ts, priority, key, sequence`
+          : `
       SELECT order_id AS id, to_char(created_ts, 'YYYY-MM-DD"T"HH24:MI:SS') AS time,
              from_zone AS pickup, to_zone AS destination, passenger_price AS price,
              'create' AS kind
       FROM ${table}
       WHERE created_ts >= $1::timestamp
-      ORDER BY created_ts, row_id`}
-    `, replayKey ? [from, excludedDriverIds] : [from])
+      ORDER BY created_ts, row_id`
+      }
+    `,
+      REPLAY_KEY ? [from, excludedDriverIds] : [from],
+    );
     while (!signal.aborted) {
-      const { rows } = await client.query<ReplayEvent>('FETCH FORWARD 256 FROM replay_orders')
-      if (!rows.length) return
-      yield* rows
+      const {rows} = await client.query<ReplayEvent>(
+        'FETCH FORWARD 256 FROM replay_orders',
+      );
+      if (!rows.length) {
+        return;
+      }
+      yield* rows;
     }
   } finally {
     try {
-      await client.query('ROLLBACK')
+      await client.query('ROLLBACK');
     } catch (error) {
-      releaseError = error instanceof Error ? error : new Error(String(error))
+      releaseError = error instanceof Error ? error : new Error(String(error));
     }
-    client.release(releaseError)
+    client.release(releaseError);
   }
 }

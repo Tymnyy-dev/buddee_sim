@@ -1,207 +1,289 @@
-import { datasetFiles, uploadChunkBytes, type Dataset } from './dataset-api.js'
+import {
+  DATASET_FILES,
+  UPLOAD_CHUNK_BYTES,
+  type Dataset,
+} from './dataset_api.js';
 
-const select = document.querySelector<HTMLSelectElement>('#dataset')!
-const picker = document.querySelector<HTMLElement>('#dataset-picker')!
-const section = document.querySelector<HTMLDetailsElement>('#dataset-manager')!
-const form = document.querySelector<HTMLFormElement>('#dataset-upload')!
-const nameInput = document.querySelector<HTMLInputElement>('#dataset-name')!
-const fileInput = document.querySelector<HTMLInputElement>('#dataset-files')!
-const cancel = document.querySelector<HTMLButtonElement>('#dataset-cancel')!
-const submit = document.querySelector<HTMLButtonElement>('#dataset-submit')!
-const status = document.querySelector<HTMLElement>('#dataset-status')!
-const list = document.querySelector<HTMLUListElement>('#datasets')!
-const progress = document.querySelector<HTMLProgressElement>('#dataset-progress')!
-const states: Record<Dataset['state'], string> = {
-  uploading: 'Загрузка CSV', importing: 'Импорт в PostgreSQL', ready: 'Готов',
-  failed: 'Ошибка импорта', deleting: 'Удаляется',
-}
-let controller: AbortController | undefined
-let current: Dataset[] = []
-let resume: Dataset | undefined
-let poll: number | undefined
+// These controls are required by the dataset panel in index.html.
+const select = document.querySelector<HTMLSelectElement>('#dataset')!;
+const picker = document.querySelector<HTMLElement>('#dataset-picker')!;
+const section = document.querySelector<HTMLDetailsElement>('#dataset-manager')!;
+const form = document.querySelector<HTMLFormElement>('#dataset-upload')!;
+const nameInput = document.querySelector<HTMLInputElement>('#dataset-name')!;
+const fileInput = document.querySelector<HTMLInputElement>('#dataset-files')!;
+const cancel = document.querySelector<HTMLButtonElement>('#dataset-cancel')!;
+const submit = document.querySelector<HTMLButtonElement>('#dataset-submit')!;
+const status = document.querySelector<HTMLElement>('#dataset-status')!;
+const list = document.querySelector<HTMLUListElement>('#datasets')!;
+const progress =
+  document.querySelector<HTMLProgressElement>('#dataset-progress')!;
+const STATES: Record<Dataset['state'], string> = {
+  uploading: 'Загрузка CSV',
+  importing: 'Импорт в PostgreSQL',
+  ready: 'Готов',
+  failed: 'Ошибка импорта',
+  deleting: 'Удаляется',
+};
+let controller: AbortController | undefined;
+let current: Dataset[] = [];
+let resume: Dataset | undefined;
+let poll: number | undefined;
 
 async function request(path = '', options?: RequestInit) {
-  const response = await fetch('./api/datasets' + path, options)
+  const response = await fetch('./api/datasets' + path, options);
   if (!response.ok) {
-    const { message } = await response.json().catch(() => ({}))
-    throw new Error(message ?? (response.status === 401 ? 'Сессия истекла. Войдите снова.' : `HTTP ${response.status}`))
+    const {message} = await response.json().catch(() => ({}));
+    throw new Error(
+      message ??
+        (response.status === 401
+          ? 'Сессия истекла. Войдите снова.'
+          : `HTTP ${response.status}`),
+    );
   }
-  return response.status === 204 ? undefined : response.json()
+  return response.status === 204 ? undefined : response.json();
 }
 
 function showError(error: unknown) {
-  status.textContent = error instanceof Error ? error.message : String(error)
+  status.textContent = error instanceof Error ? error.message : String(error);
 }
 
-function action(row: HTMLLIElement, label: string, handle: () => void | Promise<void>) {
-  const button = document.createElement('button')
-  button.type = 'button'
-  button.className = 'secondary'
-  button.textContent = label
+function action(
+  row: HTMLLIElement,
+  label: string,
+  handle: () => void | Promise<void>,
+) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'secondary';
+  button.textContent = label;
   button.onclick = async () => {
-    button.disabled = true
-    status.textContent = ''
+    button.disabled = true;
+    status.textContent = '';
     try {
-      await handle()
+      await handle();
     } catch (error) {
-      showError(error)
+      showError(error);
     } finally {
-      button.disabled = false
+      button.disabled = false;
     }
-  }
-  row.append(button)
+  };
+  row.append(button);
 }
 
 function render() {
-  const selected = select.value
-  select.replaceChildren(new Option('Текущая история', ''))
+  const selected = select.value;
+  select.replaceChildren(new Option('Текущая история', ''));
   for (const item of current.filter(dataset => dataset.state === 'ready')) {
-    select.add(new Option(item.name, item.id))
+    select.add(new Option(item.name, item.id));
   }
-  select.value = Array.from(select.options).some(option => option.value === selected) ? selected : ''
-  if (select.value !== selected) select.dispatchEvent(new Event('change'))
+  select.value = Array.from(select.options).some(
+    option => option.value === selected,
+  )
+    ? selected
+    : '';
+  if (select.value !== selected) {
+    select.dispatchEvent(new Event('change'));
+  }
 
-  list.replaceChildren()
+  list.replaceChildren();
   for (const dataset of current) {
-    const row = document.createElement('li')
-    const label = document.createElement('strong')
-    label.textContent = dataset.name
-    row.append(label, ` · ${states[dataset.state]} `)
+    const row = document.createElement('li');
+    const label = document.createElement('strong');
+    label.textContent = dataset.name;
+    row.append(label, ` · ${STATES[dataset.state]} `);
     if (dataset.message) {
-      const detail = document.createElement('small')
-      detail.textContent = dataset.message
-      row.append(detail)
+      const detail = document.createElement('small');
+      detail.textContent = dataset.message;
+      row.append(detail);
     }
-    const complete = Object.values(dataset.files).every(file => file.uploaded === file.size)
+    const complete = Object.values(dataset.files).every(
+      file => file.uploaded === file.size,
+    );
     if (dataset.state === 'uploading' && !complete) {
       action(row, 'Продолжить загрузку', () => {
-        if (controller) return
-        resume = dataset
-        nameInput.value = dataset.name
-        nameInput.readOnly = true
-        fileInput.value = ''
-        status.textContent = 'Выберите те же семь CSV.'
-        cancel.hidden = false
-        fileInput.focus()
-      })
+        if (controller) {
+          return;
+        }
+        resume = dataset;
+        nameInput.value = dataset.name;
+        nameInput.readOnly = true;
+        fileInput.value = '';
+        status.textContent = 'Выберите те же семь CSV.';
+        cancel.hidden = false;
+        fileInput.focus();
+      });
     }
-    if (complete && (dataset.state === 'uploading' || dataset.state === 'failed')) {
-      action(row, dataset.state === 'failed' ? 'Повторить импорт' : 'Импортировать', () => beginImport(dataset.id))
+    if (
+      complete &&
+      (dataset.state === 'uploading' || dataset.state === 'failed')
+    ) {
+      action(
+        row,
+        dataset.state === 'failed' ? 'Повторить импорт' : 'Импортировать',
+        () => beginImport(dataset.id),
+      );
     }
     if (dataset.state !== 'importing') {
       action(row, 'Удалить', async () => {
-        if (!window.confirm(`Удалить набор «${dataset.name}»?`)) return
-        await request('/' + dataset.id, { method: 'DELETE' })
-        if (resume?.id === dataset.id && !controller) resetForm()
-        await refreshDatasets()
-      })
+        if (!window.confirm(`Удалить набор «${dataset.name}»?`)) {
+          return;
+        }
+        await request('/' + dataset.id, {method: 'DELETE'});
+        if (resume?.id === dataset.id && !controller) {
+          resetForm();
+        }
+        await refreshDatasets();
+      });
     }
-    list.append(row)
+    list.append(row);
   }
 }
 
+/** Refreshes the dataset picker and polls while an import is running. */
 export async function refreshDatasets() {
-  window.clearTimeout(poll)
-  const data: { enabled: boolean; datasets: Dataset[] } = await request()
-  current = data.datasets
-  picker.hidden = section.hidden = !data.enabled
-  render()
+  window.clearTimeout(poll);
+  const data: {enabled: boolean; datasets: Dataset[]} = await request();
+  current = data.datasets;
+  section.hidden = !data.enabled;
+  picker.hidden = !data.enabled;
+  render();
   if (current.some(dataset => dataset.state === 'importing')) {
-    poll = window.setTimeout(() => refreshDatasets().catch(showError), 2000)
+    poll = window.setTimeout(() => refreshDatasets().catch(showError), 2000);
   }
 }
 
 async function beginImport(id: string) {
-  await request(`/${id}/import`, { method: 'POST' })
-  await refreshDatasets()
+  await request(`/${id}/import`, {method: 'POST'});
+  await refreshDatasets();
 }
 
 function resetForm() {
-  form.reset()
-  resume = undefined
-  nameInput.readOnly = false
-  cancel.hidden = true
+  form.reset();
+  resume = undefined;
+  nameInput.readOnly = false;
+  cancel.hidden = true;
 }
 
 cancel.onclick = () => {
-  if (controller) controller.abort()
-  else resetForm()
-}
+  if (controller) {
+    controller.abort();
+  } else {
+    resetForm();
+  }
+};
 
 form.onsubmit = async event => {
-  event.preventDefault()
-  if (controller) return
-  const files = new Map(Array.from(fileInput.files ?? [], file => [file.name, file]))
-  if (fileInput.files?.length !== datasetFiles.length || !datasetFiles.every(file => files.has(file))) {
-    status.textContent = 'Выберите все семь CSV с исходными именами.'
-    return
+  event.preventDefault();
+  if (controller) {
+    return;
   }
-  const manifest = Object.fromEntries(Array.from(files, ([name, file]) => [
-    name, { size: file.size, modified: file.lastModified },
-  ]))
-  if (resume && datasetFiles.some(file => resume!.files[file].size !== manifest[file].size ||
-      resume!.files[file].modified !== manifest[file].modified)) {
-    status.textContent = 'Файлы отличаются от тех, с которыми началась загрузка.'
-    return
+  const files = new Map(
+    Array.from(fileInput.files ?? [], file => [file.name, file]),
+  );
+  if (
+    fileInput.files?.length !== DATASET_FILES.length ||
+    !DATASET_FILES.every(file => files.has(file))
+  ) {
+    status.textContent = 'Выберите все семь CSV с исходными именами.';
+    return;
+  }
+  const manifest = Object.fromEntries(
+    Array.from(files, ([name, file]) => [
+      name,
+      {size: file.size, modified: file.lastModified},
+    ]),
+  );
+  const resumedDataset = resume;
+  if (
+    resumedDataset &&
+    DATASET_FILES.some(
+      file =>
+        resumedDataset.files[file].size !== manifest[file].size ||
+        resumedDataset.files[file].modified !== manifest[file].modified,
+    )
+  ) {
+    status.textContent =
+      'Файлы отличаются от тех, с которыми началась загрузка.';
+    return;
   }
 
-  controller = new AbortController()
-  const { signal } = controller
-  submit.disabled = fileInput.disabled = true
-  nameInput.readOnly = true
-  cancel.hidden = false
-  progress.hidden = false
-  progress.max = [...files.values()].reduce((sum, file) => sum + file.size, 0)
-  status.textContent = 'Загрузка CSV…'
+  controller = new AbortController();
+  const {signal} = controller;
+  fileInput.disabled = true;
+  submit.disabled = true;
+  nameInput.readOnly = true;
+  cancel.hidden = false;
+  progress.hidden = false;
+  progress.max = [...files.values()].reduce((sum, file) => sum + file.size, 0);
+  status.textContent = 'Загрузка CSV…';
   try {
-    let dataset: Dataset = resume ?? await request('', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: nameInput.value, files: manifest }),
-      signal,
-    })
-    resume = dataset
-    for (const file of datasetFiles) {
-      let failures = 0
-      const blob = files.get(file)!
+    let dataset: Dataset =
+      resume ??
+      (await request('', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({name: nameInput.value, files: manifest}),
+        signal,
+      }));
+    resume = dataset;
+    for (const file of DATASET_FILES) {
+      let failures = 0;
+      // Every required file was checked before starting the upload.
+      const blob = files.get(file)!;
       while (dataset.files[file].uploaded < blob.size) {
-        const offset = dataset.files[file].uploaded
-        progress.value = Object.values(dataset.files).reduce((sum, entry) => sum + entry.uploaded, 0)
-        status.textContent = `Загрузка ${file}…`
+        const offset = dataset.files[file].uploaded;
+        progress.value = Object.values(dataset.files).reduce(
+          (sum, entry) => sum + entry.uploaded,
+          0,
+        );
+        status.textContent = `Загрузка ${file}…`;
         try {
           const result = await request(`/${dataset.id}/${file}`, {
             method: 'PUT',
-            headers: { 'Upload-Offset': String(offset) },
-            body: blob.slice(offset, offset + uploadChunkBytes),
+            headers: {'Upload-Offset': String(offset)},
+            body: blob.slice(offset, offset + UPLOAD_CHUNK_BYTES),
             signal,
-          })
-          dataset.files[file].uploaded = result.uploaded
-          failures = 0
+          });
+          dataset.files[file].uploaded = result.uploaded;
+          failures = 0;
         } catch (error) {
-          if (signal.aborted || ++failures > 2) throw error
-          const data: { datasets: Dataset[] } = await request('', { signal })
-          const updated = data.datasets.find(item => item.id === dataset.id)
-          if (!updated || updated.state !== 'uploading') throw error
-          dataset = resume = updated
+          if (signal.aborted || ++failures > 2) {
+            throw error;
+          }
+          const data: {datasets: Dataset[]} = await request('', {signal});
+          const updated = data.datasets.find(item => item.id === dataset.id);
+          if (!updated || updated.state !== 'uploading') {
+            throw error;
+          }
+          resume = updated;
+          dataset = updated;
         }
       }
     }
-    progress.value = progress.max
-    resetForm()
-    status.textContent = ''
-    await beginImport(dataset.id)
+    progress.value = progress.max;
+    resetForm();
+    status.textContent = '';
+    await beginImport(dataset.id);
   } catch (error) {
-    if (signal.aborted) status.textContent = 'Передача остановлена. Загрузку можно продолжить.'
-    else showError(error)
-    await refreshDatasets().catch(() => {})
+    if (signal.aborted) {
+      status.textContent = 'Передача остановлена. Загрузку можно продолжить.';
+    } else {
+      showError(error);
+    }
+    await refreshDatasets().catch(() => {
+      // Keep the transfer error visible if refreshing the list also fails.
+    });
   } finally {
-    controller = undefined
-    submit.disabled = fileInput.disabled = false
-    progress.hidden = true
-    nameInput.readOnly = Boolean(resume)
-    cancel.hidden = !resume
-    cancel.textContent = resume ? 'Сбросить выбор' : 'Прервать загрузку'
+    controller = undefined;
+    fileInput.disabled = false;
+    submit.disabled = false;
+    progress.hidden = true;
+    nameInput.readOnly = Boolean(resume);
+    cancel.hidden = !resume;
+    cancel.textContent = resume ? 'Сбросить выбор' : 'Прервать загрузку';
   }
-}
+};
 
-submit.addEventListener('click', () => { cancel.textContent = 'Прервать загрузку' })
+submit.addEventListener('click', () => {
+  cancel.textContent = 'Прервать загрузку';
+});
