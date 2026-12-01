@@ -24,6 +24,8 @@ h2 { margin: 0; font-size: 1.15rem; }
 fieldset { border: 0; padding: 0; margin: 18px 0 0; min-width: 0; }
 label { display: grid; gap: 7px; margin-bottom: 15px; font-size: .9rem; font-weight: 600; }
 input, textarea, select { width: 100%; min-width: 0; padding: 10px; background: #0d1420; color: inherit; border: 1px solid var(--line); border-radius: 8px; font: .875rem ui-monospace, monospace; }
+.background-option { display: flex; align-items: center; }
+.background-option input { width: auto; margin: 0; }
 textarea { resize: vertical; }
 .hint { font-size: .875rem; color: var(--muted); line-height: 1.5; }
 .actions, .panel-head { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }

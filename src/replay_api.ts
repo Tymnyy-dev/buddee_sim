@@ -41,3 +41,13 @@ export type OrdersRange = OrderDates & {
   endpoint: string;
   replayDrivers: boolean;
 };
+
+/** Current state and retained journal of a background replay. */
+export interface BackgroundReplay {
+  offset: number;
+  events: ReplayUpdate[];
+  counters: Partial<Record<Counter, number>>;
+  speed: number;
+  pausedAt?: string;
+  result?: 'done' | 'error' | 'stop';
+}

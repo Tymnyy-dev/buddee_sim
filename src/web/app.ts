@@ -1,5 +1,10 @@
 import {refreshDatasets} from './datasets.js';
-import type {Counter, OrdersRange, ReplayUpdate} from '../replay_api.js';
+import type {
+  BackgroundReplay,
+  Counter,
+  OrdersRange,
+  ReplayUpdate,
+} from '../replay_api.js';
 
 function element<T extends HTMLElement>(selector: string): T {
   const match = document.querySelector<T>(selector);
@@ -17,6 +22,7 @@ interface Run {
   controller: AbortController;
   id?: string | null;
   paused?: boolean;
+  background?: boolean;
 }
 
 const form = element<HTMLFormElement>('#config');
@@ -29,6 +35,8 @@ const fromInput = element<HTMLInputElement>('#config [name="from"]');
 const excludeDrivers = element<HTMLTextAreaElement>(
   '#config [name="excludeDrivers"]',
 );
+const background = element<HTMLInputElement>('#background');
+const BACKGROUND_RUN_KEY = location.pathname + ':buddee-background-run';
 const start = element<HTMLButtonElement>('#start');
 const range = element('#range');
 const pause = element<HTMLButtonElement>('#pause');
@@ -46,6 +54,11 @@ const COUNTER_NAMES: Counter[] = [
 const counters = new Map(
   COUNTER_NAMES.map(name => [name, element(`#${name}`)]),
 );
+const RESULTS = {
+  stop: 'Остановлено',
+  done: 'Завершено',
+  error: 'Ошибка',
+};
 const LABELS: Record<ReplayUpdate['event'], string> = {
   connection: 'WS',
   send: 'Команда',
@@ -67,7 +80,9 @@ const LABELS: Record<ReplayUpdate['event'], string> = {
 let run: Run | undefined;
 
 function setStatus(message: string, state = '') {
-  status.textContent = message;
+  if (status.textContent !== message) {
+    status.textContent = message;
+  }
   status.dataset.state = state;
 }
 
@@ -92,6 +107,91 @@ function append({event, message, time: sourceTime}: ReplayUpdate) {
   }
 }
 
+function beginRun(current: Run) {
+  run = current;
+  dataset.disabled = true;
+  settings.disabled = true;
+  speedSettings.disabled = true;
+  background.disabled = true;
+  start.disabled = true;
+  stop.hidden = true;
+  journal.replaceChildren();
+  empty.hidden = false;
+  for (const counter of counters.values()) {
+    counter.textContent = '0';
+  }
+  setStatus('Выполняется');
+}
+
+function finishRun(reloadRange: boolean) {
+  run = undefined;
+  start.textContent = 'Запустить';
+  pause.disabled = true;
+  stop.hidden = true;
+  stop.disabled = false;
+  background.disabled = false;
+  dataset.disabled = false;
+  if (reloadRange) {
+    void loadRange(true);
+  } else {
+    settings.disabled = false;
+    speedSettings.disabled = false;
+    start.disabled = false;
+  }
+}
+
+async function watchBackground(current: Run) {
+  const {signal} = current.controller;
+  let cursor = 0;
+  while (!signal.aborted) {
+    try {
+      const response = await fetch(
+        `./api/run/${current.id}?cursor=${cursor}`, {signal},
+      );
+      if (response.status === 404) {
+        throw await responseError(response);
+      }
+      if (!response.ok) {
+        setStatus('Связь с симулятором прервана', 'error');
+      } else {
+        const snapshot: BackgroundReplay = await response.json();
+        for (const update of snapshot.events) {
+          append(update);
+        }
+        cursor = snapshot.offset + snapshot.events.length;
+        for (const [field, counter] of counters) {
+          counter.textContent = String(snapshot.counters[field] ?? 0);
+        }
+        if (snapshot.result) {
+          setStatus(RESULTS[snapshot.result], snapshot.result);
+          return;
+        }
+        const paused = snapshot.pausedAt !== undefined;
+        if (current.paused !== paused) {
+          current.paused = paused;
+          speed.value = String(snapshot.speed);
+          speedSettings.disabled = !paused;
+          start.textContent = paused ? 'Продолжить' : 'Запустить';
+          start.disabled = !paused;
+          pause.disabled = paused;
+        }
+        stop.hidden = false;
+        setStatus(
+          snapshot.pausedAt === undefined
+            ? 'Выполняется в фоне'
+            : `Пауза · ${snapshot.pausedAt.replace('T', ' ')}`,
+        );
+      }
+    } catch (error) {
+      if (!(error instanceof TypeError)) {
+        throw error;
+      }
+      setStatus('Связь с симулятором прервана', 'error');
+    }
+    await new Promise(resolve => setTimeout(resolve, 1000));
+  }
+}
+
 form.addEventListener('submit', async event => {
   event.preventDefault();
   if (run) {
@@ -107,22 +207,12 @@ form.addEventListener('submit', async event => {
     from: from.length === 16 ? from + ':00' : from,
     speed: speed.valueAsNumber,
     excludeDrivers: excludeDrivers.disabled ? '' : excludeDrivers.value,
+    background: background.checked,
   };
   const controller = new AbortController();
-  const current: Run = {controller};
-  run = current;
+  const current: Run = {controller, background: config.background};
   const {signal} = controller;
-  dataset.disabled = true;
-  settings.disabled = true;
-  speedSettings.disabled = true;
-  start.disabled = true;
-  stop.hidden = true;
-  journal.replaceChildren();
-  empty.hidden = false;
-  for (const counter of counters.values()) {
-    counter.textContent = '0';
-  }
-  setStatus('Выполняется');
+  beginRun(current);
 
   try {
     const response = await fetch('./api/run', {
@@ -133,6 +223,14 @@ form.addEventListener('submit', async event => {
     });
     if (!response.ok) {
       throw await responseError(response);
+    }
+
+    if (current.background) {
+      const {id}: {id: string} = await response.json();
+      current.id = id;
+      localStorage.setItem(BACKGROUND_RUN_KEY, id);
+      await watchBackground(current);
+      return;
     }
 
     current.id = response.headers.get('X-Replay-Run');
@@ -195,23 +293,13 @@ form.addEventListener('submit', async event => {
       append({event: 'error', message: errorMessage(error)});
     }
   } finally {
-    run = undefined;
-    start.textContent = 'Запустить';
-    pause.disabled = true;
-    dataset.disabled = false;
-    if (config.dataset !== dataset.value) {
-      void loadRange();
-    } else {
-      settings.disabled = false;
-      speedSettings.disabled = false;
-      start.disabled = false;
-    }
-    stop.hidden = true;
+    forgetBackground(current);
+    finishRun(config.dataset !== dataset.value);
   }
 });
 
 async function controlRun(
-  action: 'pause' | 'resume',
+  action: 'pause' | 'resume' | 'stop',
   button: HTMLButtonElement,
 ) {
   const current = run;
@@ -249,7 +337,34 @@ async function controlRun(
 }
 
 pause.addEventListener('click', () => controlRun('pause', pause));
-stop.addEventListener('click', () => run?.controller.abort());
+stop.addEventListener('click', () => {
+  if (run?.background) {
+    void controlRun('stop', stop);
+  } else {
+    run?.controller.abort();
+  }
+});
+
+function forgetBackground(current: Run) {
+  if (current.background && current.id === localStorage.getItem(BACKGROUND_RUN_KEY)) {
+    localStorage.removeItem(BACKGROUND_RUN_KEY);
+  }
+}
+
+async function restoreBackground(id: string) {
+  const current: Run = {controller: new AbortController(), id, background: true};
+  background.checked = true;
+  beginRun(current);
+  try {
+    await watchBackground(current);
+  } catch (error) {
+    setStatus('Ошибка', 'error');
+    append({event: 'error', message: errorMessage(error)});
+  } finally {
+    forgetBackground(current);
+    finishRun(true);
+  }
+}
 
 async function responseError(response: Response) {
   const payload: {message?: string} = await response.json().catch(() => ({}));
@@ -257,7 +372,7 @@ async function responseError(response: Response) {
 }
 
 let rangeRequest: AbortController | undefined;
-async function loadRange() {
+async function loadRange(preserveStatus = false) {
   rangeRequest?.abort();
   rangeRequest = new AbortController();
   const {signal} = rangeRequest;
@@ -296,7 +411,9 @@ async function loadRange() {
     settings.disabled = false;
     speedSettings.disabled = false;
     start.disabled = false;
-    setStatus('Готово к запуску');
+    if (!preserveStatus) {
+      setStatus('Готово к запуску');
+    }
   } catch (error) {
     if (signal.aborted) {
       return;
@@ -316,4 +433,9 @@ void refreshDatasets().catch(error => {
   section.hidden = false;
   element('#dataset-status').textContent = errorMessage(error);
 });
-void loadRange();
+const backgroundId = localStorage.getItem(BACKGROUND_RUN_KEY);
+if (backgroundId) {
+  void restoreBackground(backgroundId);
+} else {
+  void loadRange();
+}

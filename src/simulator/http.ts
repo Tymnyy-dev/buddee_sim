@@ -3,7 +3,7 @@ import {once} from 'node:events';
 import {readFile} from 'node:fs/promises';
 import type {IncomingMessage, ServerResponse} from 'node:http';
 import {DATASET_FILES} from '../web/dataset_api.js';
-import type {ReplayUpdate} from '../replay_api.js';
+import type {BackgroundReplay, Counter, ReplayUpdate} from '../replay_api.js';
 import {
   acceptsKey,
   ACCESS_REQUIRED,
@@ -24,7 +24,17 @@ import {
 import {parseTime, simulate, type ReplayConfig, type Run} from './replay.js';
 import {DEFAULT_ENDPOINT, REPLAY_KEY} from './settings.js';
 
-const runs = new Map<string, Run>();
+interface ActiveRun extends Run {
+  controller: AbortController;
+}
+
+const runs = new Map<string, ActiveRun>();
+const backgroundRuns = new Map<string, BackgroundReplay>();
+const COUNTERS: readonly Counter[] = [
+  'sent', 'accepted', 'assigned', 'rejected', 'activeShifts',
+];
+const JOURNAL_LIMIT = 500;
+const RESULT_RETENTION_MS = 60 * 60 * 1000;
 
 const ASSETS = new Map<string, [string, string]>([
   ['/', ['../../src/web/index.html', 'text/html']],
@@ -290,15 +300,36 @@ export async function handle(
     return;
   }
 
-  const control = /^\/api\/run\/([a-f0-9-]{36})\/(pause|resume)$/.exec(path);
+  if (request.headers['sec-fetch-site'] === 'cross-site') {
+    response.writeHead(403).end();
+    return;
+  }
+  const background = /^\/api\/run\/([a-f0-9-]{36})$/.exec(path);
+  if (request.method === 'GET' && background) {
+    const snapshot = backgroundRuns.get(background[1]);
+    response.setHeader('Cache-Control', 'no-store');
+    if (snapshot) {
+      const cursor = Number(url.searchParams.get('cursor'));
+      const start = Number.isSafeInteger(cursor)
+        ? Math.min(Math.max(0, cursor - snapshot.offset), snapshot.events.length)
+        : 0;
+      json(response, 200, {
+        ...snapshot,
+        offset: snapshot.offset + start,
+        events: snapshot.events.slice(start),
+      });
+    } else {
+      json(response, 404, {message: 'Фоновый запуск больше недоступен'});
+    }
+    return;
+  }
+
+  const control = /^\/api\/run\/([a-f0-9-]{36})\/(pause|resume|stop)$/.exec(path);
   if (request.method !== 'POST' || (path !== '/api/run' && !control)) {
     response.writeHead(404).end();
     return;
   }
-  if (
-    request.headers['sec-fetch-site'] === 'cross-site' ||
-    request.headers['content-type'] !== 'application/json'
-  ) {
+  if (request.headers['content-type'] !== 'application/json') {
     response.writeHead(403).end();
     return;
   }
@@ -324,6 +355,11 @@ export async function handle(
       response.writeHead(404).end();
       return;
     }
+    if (action === 'stop') {
+      run.controller.abort();
+      response.writeHead(204).end();
+      return;
+    }
     const pause = action === 'pause';
     if (pause !== run.pauseRequested) {
       if (!pause && typeof speed === 'number') {
@@ -339,12 +375,14 @@ export async function handle(
   }
 
   const controller = new AbortController();
-  response.once('close', () => controller.abort());
+
   let config;
+  let runInBackground = false;
   let lease: Awaited<ReturnType<typeof leaseDataset>> | undefined;
   try {
     const input = await readJson(request);
     config = readConfig(input);
+    runInBackground = input.background === true;
     if (input.dataset !== undefined && input.dataset !== '') {
       if (typeof input.dataset !== 'string') {
         throw new DatasetError(400, 'Некорректный набор');
@@ -359,17 +397,79 @@ export async function handle(
     return;
   }
 
-  if (controller.signal.aborted) {
+  if (response.destroyed) {
     lease?.release();
     return;
   }
   const runId = randomUUID();
-  const run = {
+  const run: ActiveRun = {
+    controller,
     speed: config.speed,
     pauseRequested: false,
     changed: new AbortController(),
   };
   runs.set(runId, run);
+  if (runInBackground) {
+    const snapshot: BackgroundReplay = {
+      offset: 0,
+      events: [],
+      counters: {},
+      speed: config.speed,
+    };
+    backgroundRuns.set(runId, snapshot);
+    response.setHeader('Cache-Control', 'no-store');
+    json(response, 202, {id: runId});
+
+    function record(event: ReplayUpdate) {
+      snapshot.events.push(event);
+      if (snapshot.events.length > JOURNAL_LIMIT) {
+        snapshot.events.shift();
+        snapshot.offset++;
+      }
+      for (const counter of COUNTERS) {
+        const value = event[counter];
+        if (value !== undefined) {
+          snapshot.counters[counter] = value;
+        }
+      }
+      if (event.event === 'paused') {
+        snapshot.pausedAt = event.time;
+      } else if (event.event === 'resumed') {
+        delete snapshot.pausedAt;
+        snapshot.speed = event.speed;
+      } else if (
+        event.event === 'done' || event.event === 'error' || event.event === 'stop'
+      ) {
+        snapshot.result = event.event;
+      }
+    }
+
+    try {
+      await simulate(
+        config,
+        run,
+        async event => {
+          controller.signal.throwIfAborted();
+          record(event);
+        },
+        controller.signal,
+      );
+    } catch (error) {
+      record(controller.signal.aborted
+        ? {
+            event: 'stop',
+            message: 'Запуск остановлен. Созданные заказы остались на бэкенде.',
+          }
+        : {event: 'error', message: errorMessage(error)});
+    } finally {
+      runs.delete(runId);
+      lease?.release();
+      setTimeout(() => backgroundRuns.delete(runId), RESULT_RETENTION_MS).unref();
+    }
+    return;
+  }
+
+  response.once('close', () => controller.abort());
   response.writeHead(200, {
     'Content-Type': 'application/x-ndjson; charset=utf-8',
     'X-Replay-Run': runId,
