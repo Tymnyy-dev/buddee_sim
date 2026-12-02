@@ -2,7 +2,7 @@ import {refreshDatasets} from './datasets.js';
 import type {
   BackgroundReplay,
   Counter,
-  OrdersRange,
+  ReplayShift,
   ReplayUpdate,
 } from '../replay_api.js';
 
@@ -30,12 +30,8 @@ const dataset = element<HTMLSelectElement>('#dataset');
 const settings = element<HTMLFieldSetElement>('#settings');
 const speedSettings = element<HTMLFieldSetElement>('#speed-settings');
 const speed = element<HTMLInputElement>('#config [name="speed"]');
-const endpoint = element<HTMLInputElement>('#config [name="endpoint"]');
-const fromInput = element<HTMLInputElement>('#config [name="from"]');
-const excludeDrivers = element<HTMLTextAreaElement>(
-  '#config [name="excludeDrivers"]',
-);
-const background = element<HTMLInputElement>('#background');
+const driver = element<HTMLInputElement>('[name="driverId"]');
+const shift = element<HTMLSelectElement>('[name="shiftId"]');
 const BACKGROUND_RUN_KEY = location.pathname + ':buddee-background-run';
 const start = element<HTMLButtonElement>('#start');
 const range = element('#range');
@@ -47,8 +43,6 @@ const empty = element('#empty');
 const COUNTER_NAMES: Counter[] = [
   'sent',
   'accepted',
-  'assigned',
-  'rejected',
   'activeShifts',
 ];
 const counters = new Map(
@@ -112,7 +106,6 @@ function beginRun(current: Run) {
   dataset.disabled = true;
   settings.disabled = true;
   speedSettings.disabled = true;
-  background.disabled = true;
   start.disabled = true;
   stop.hidden = true;
   journal.replaceChildren();
@@ -125,11 +118,10 @@ function beginRun(current: Run) {
 
 function finishRun(reloadRange: boolean) {
   run = undefined;
-  start.textContent = 'Запустить';
+  start.textContent = 'Подготовить смену';
   pause.disabled = true;
   stop.hidden = true;
   stop.disabled = false;
-  background.disabled = false;
   dataset.disabled = false;
   if (reloadRange) {
     void loadRange(true);
@@ -171,7 +163,7 @@ async function watchBackground(current: Run) {
           current.paused = paused;
           speed.value = String(snapshot.speed);
           speedSettings.disabled = !paused;
-          start.textContent = paused ? 'Продолжить' : 'Запустить';
+          start.textContent = paused ? 'Продолжить' : 'Подготовить смену';
           start.disabled = !paused;
           pause.disabled = paused;
         }
@@ -192,109 +184,48 @@ async function watchBackground(current: Run) {
   }
 }
 
+let prepareWait: AbortController | undefined;
 form.addEventListener('submit', async event => {
   event.preventDefault();
   if (run) {
-    if (run.paused) {
-      await controlRun('resume', start);
-    }
+    if (run.paused) await controlRun('resume', start);
     return;
   }
-  const from = fromInput.value;
-  const config = {
-    endpoint: endpoint.value.trim(),
-    dataset: dataset.value,
-    from: from.length === 16 ? from + ':00' : from,
-    speed: speed.valueAsNumber,
-    excludeDrivers: excludeDrivers.disabled ? '' : excludeDrivers.value,
-    background: background.checked,
-  };
-  const controller = new AbortController();
-  const current: Run = {controller, background: config.background};
-  const {signal} = controller;
-  beginRun(current);
-
+  start.disabled = true;
   try {
-    const response = await fetch('./api/run', {
+    const response = await fetch('./api/prepare', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(config),
-      signal,
+      body: JSON.stringify({
+        dataset: dataset.value, driverId: driver.value.trim(),
+        shiftId: shift.value, speed: speed.valueAsNumber,
+      }),
     });
-    if (!response.ok) {
-      throw await responseError(response);
-    }
-
-    if (current.background) {
-      const {id}: {id: string} = await response.json();
-      current.id = id;
-      localStorage.setItem(BACKGROUND_RUN_KEY, id);
-      await watchBackground(current);
-      return;
-    }
-
-    current.id = response.headers.get('X-Replay-Run');
-    pause.disabled = !current.id;
-    if (!response.body) {
-      throw new Error('Поток событий прервался');
-    }
-    let pending = '';
-    let finished = false;
-    for await (const chunk of response.body.pipeThrough(
-      new TextDecoderStream(),
-    )) {
-      const lines = (pending + chunk).split('\n');
-      pending = lines.pop() ?? '';
-      for (const line of lines) {
-        const update: ReplayUpdate = JSON.parse(line);
-        append(update);
-        for (const [field, counter] of counters) {
-          if (Number.isInteger(update[field])) {
-            counter.textContent = String(update[field]);
-          }
-        }
-        if (update.event === 'paused' || update.event === 'resumed') {
-          current.paused = update.event === 'paused';
-          speedSettings.disabled = !current.paused;
-          if (update.event === 'resumed' && update.speed !== undefined) {
-            speed.value = String(update.speed);
-          }
-          start.textContent = current.paused ? 'Продолжить' : 'Запустить';
-          start.disabled = !current.paused;
-          pause.disabled = current.paused;
-          stop.hidden = !current.paused;
-          setStatus(
-            current.paused
-              ? `Пауза · ${update.time.replace('T', ' ')}`
-              : 'Выполняется',
-          );
-        }
-        if (update.event === 'done' || update.event === 'error') {
-          finished = true;
-          setStatus(
-            update.event === 'done' ? 'Завершено' : 'Ошибка',
-            update.event,
-          );
-        }
+    if (!response.ok) throw await responseError(response);
+    const {id}: {id: string} = await response.json();
+    prepareWait?.abort();
+    const controller = new AbortController();
+    prepareWait = controller;
+    const {signal} = controller;
+    setStatus('Смена подготовлена. Ожидаем запуска из Buddee Web.');
+    start.disabled = false;
+    while (!signal.aborted) {
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      if (signal.aborted) return;
+      const state = await fetch('./api/prepare?' + new URLSearchParams({id}), {signal});
+      if (!state.ok) throw await responseError(state);
+      const {runId}: {runId?: string} = await state.json();
+      if (signal.aborted) return;
+      if (runId) {
+        localStorage.setItem(BACKGROUND_RUN_KEY, runId);
+        await restoreBackground(runId);
+        return;
       }
     }
-    if (!finished) {
-      throw new Error('Поток событий прервался');
-    }
   } catch (error) {
-    if (signal.aborted) {
-      setStatus('Остановлено');
-      append({
-        event: 'stop',
-        message: 'Запуск остановлен. Созданные заказы остались на бэкенде.',
-      });
-    } else {
-      setStatus('Ошибка', 'error');
-      append({event: 'error', message: errorMessage(error)});
-    }
-  } finally {
-    forgetBackground(current);
-    finishRun(config.dataset !== dataset.value);
+    if (error instanceof DOMException && error.name === 'AbortError') return;
+    setStatus(errorMessage(error), 'error');
+    if (!run) start.disabled = false;
   }
 });
 
@@ -353,7 +284,6 @@ function forgetBackground(current: Run) {
 
 async function restoreBackground(id: string) {
   const current: Run = {controller: new AbortController(), id, background: true};
-  background.checked = true;
   beginRun(current);
   try {
     await watchBackground(current);
@@ -376,57 +306,57 @@ async function loadRange(preserveStatus = false) {
   rangeRequest?.abort();
   rangeRequest = new AbortController();
   const {signal} = rangeRequest;
+  const previous = shift.value;
+  shift.replaceChildren();
   start.disabled = true;
   speedSettings.disabled = true;
-  settings.disabled = true;
-  range.textContent = 'Читаем диапазон дат из PostgreSQL…';
-  const query = dataset.value
-    ? '?' + new URLSearchParams({dataset: dataset.value})
-    : '';
+  settings.disabled = false;
+  const driverId = driver.value.trim();
+  if (!/^\d{1,19}$/.test(driverId)) {
+    range.textContent = 'Введите ID водителя.';
+    return;
+  }
+
+  range.textContent = 'Загружаем смены водителя…';
+  const query = new URLSearchParams({driverId, dataset: dataset.value});
   try {
-    const response = await fetch('./api/orders-range' + query, {signal});
-    if (!response.ok) {
-      throw await responseError(response);
-    }
-    const data: OrdersRange = await response.json();
-    if (signal.aborted) {
+    const response = await fetch('./api/shifts?' + query, {signal});
+    if (!response.ok) throw await responseError(response);
+    const data: {shifts: ReplayShift[]; replayEnabled: boolean} = await response.json();
+    if (signal.aborted) return;
+    if (!data.replayEnabled) {
+      range.textContent = 'Для запуска задайте REPLAY_DRIVER_KEY в обоих проектах.';
       return;
     }
-    if (data.first === null) {
-      range.textContent = 'В PostgreSQL пока нет заказов.';
-      setStatus('Нет данных');
+    for (const {id, start, end} of data.shifts) {
+      shift.add(new Option(`${start.replace('T', ' ')} — ${end.replace('T', ' ')}`, id));
+    }
+    if (data.shifts.some(item => item.id === previous)) shift.value = previous;
+    if (!data.shifts.length) {
+      range.textContent = 'Нет смен с началом 15 декабря 2025 года или позже.';
       return;
     }
-    endpoint.value = data.endpoint;
-    endpoint.readOnly = data.replayDrivers;
-    excludeDrivers.disabled = !data.replayDrivers;
-    if (!data.replayDrivers) {
-      element('#exclude-drivers-hint').textContent =
-        'Назначения выключены. Задайте одинаковый REPLAY_DRIVER_KEY в обоих Compose-проектах.';
-    }
-    fromInput.min = dataset.value ? data.first : '';
-    fromInput.max = dataset.value ? data.last : '';
-    fromInput.value = data.first;
-    range.textContent = `Данные с ${data.first.replace('T', ' ')} по ${data.last.replace('T', ' ')}. Используется время из базы.`;
-    settings.disabled = false;
+    range.textContent = 'Время из исходных CSV.';
     speedSettings.disabled = false;
     start.disabled = false;
-    if (!preserveStatus) {
-      setStatus('Готово к запуску');
-    }
+    if (!preserveStatus) setStatus('Готово к запуску');
   } catch (error) {
-    if (signal.aborted) {
-      return;
-    }
+    if (signal.aborted) return;
     range.textContent = errorMessage(error);
     setStatus('Ошибка загрузки', 'error');
   }
 }
 
+let driverChange: ReturnType<typeof setTimeout> | undefined;
+driver.addEventListener('input', () => {
+  if (run) return;
+  rangeRequest?.abort();
+  start.disabled = true;
+  clearTimeout(driverChange);
+  driverChange = setTimeout(() => void loadRange(), 250);
+});
 dataset.addEventListener('change', () => {
-  if (!run) {
-    void loadRange();
-  }
+  if (!run) void loadRange();
 });
 void refreshDatasets().catch(error => {
   const section = element('#dataset-manager');

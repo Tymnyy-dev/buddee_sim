@@ -19,6 +19,7 @@ import {Pool} from 'pg';
 import {
   DATASET_FILES,
   UPLOAD_CHUNK_BYTES,
+  validDatasetFiles,
   type Dataset,
   type DatasetFile,
 } from '../web/dataset_api.js';
@@ -227,9 +228,9 @@ export async function createDataset(input: Record<string, unknown>) {
     name.length > 100 ||
     !manifest ||
     typeof manifest !== 'object' ||
-    Object.keys(manifest).length !== DATASET_FILES.length
+    !validDatasetFiles(Object.keys(manifest))
   ) {
-    throw new DatasetError(400, 'Укажите название и семь CSV-файлов');
+    throw new DatasetError(400, 'Укажите название и CSV полного набора или финального фрагмента');
   }
 
   const files: Partial<Dataset['files']> = {};
@@ -237,6 +238,10 @@ export async function createDataset(input: Record<string, unknown>) {
     Object.entries(manifest),
   );
   for (const file of DATASET_FILES) {
+    if (!Object.hasOwn(entries, file)) {
+      files[file] = {size: 0, modified: 0, uploaded: 0};
+      continue;
+    }
     const entry = entries[file];
     if (
       !entry ||
@@ -410,7 +415,7 @@ export async function startImport(id: string) {
         file => dataset.files[file].uploaded !== dataset.files[file].size,
       )
     ) {
-      throw new DatasetError(409, 'Сначала загрузите все семь файлов');
+      throw new DatasetError(409, 'Сначала загрузите все файлы набора');
     }
     const space = await statfs(STORAGE);
     if (space.bavail * space.bsize < MINIMUM_IMPORT_BYTES) {

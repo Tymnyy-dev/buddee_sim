@@ -49,7 +49,7 @@ REQUIRED = {
 }
 INDEXES = {
     "orders": ("order_id", "from_zone, created_ts"),
-    "shifts": ("shift_id",),
+    "shifts": ("shift_id", "driver_id, shift_start"),
     "feed_snapshots": ("shift_id, ts, row_id", "driver_zone, ts"),
     "smart_notifications": ("shift_id, sent_ts, row_id", "driver_zone, sent_ts"),
     "bids": ("order_id", "shift_id, bid_ts"),
@@ -141,6 +141,18 @@ def import_data(command, schema, files, replay_reader=None):
                                  f"row_id bigint GENERATED ALWAYS AS IDENTITY, {definition});\n")
                     if table in files:
                         counts[table] = stream_table(output, table, *files[table])
+                if "shifts" not in files:
+                    output.write("""
+                        INSERT INTO shifts (shift_id, driver_id, shift_start, shift_end)
+                        SELECT shift_id, driver_id, min(ts), max(ts)
+                        FROM (
+                            SELECT shift_id, driver_id, ts FROM feed_snapshots
+                            UNION ALL
+                            SELECT shift_id, driver_id, sent_ts FROM smart_notifications
+                        ) events
+                        WHERE isfinite(ts)
+                        GROUP BY shift_id, driver_id;
+                    """)
                 for table, indexes in INDEXES.items():
                     for columns in indexes:
                         output.write(f"CREATE INDEX ON {table} ({columns});\n")

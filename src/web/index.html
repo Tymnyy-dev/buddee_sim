@@ -10,13 +10,14 @@
 <body>
   <header class="top"><div class="wrap"><strong>buddee<span>.</span></strong><span class="product">Simulator</span></div></header>
   <main class="wrap">
-    <h1>Воспроизведение заказов</h1>
-    <p class="intro">Отправка заказов из PostgreSQL в Buddee Backend по WebSocket.</p>
+    <h1>Воспроизведение смены</h1>
+    <p class="intro">Воспроизведение ленты выбранного водителя.</p>
     <details id="dataset-manager" class="panel dataset-manager" hidden>
       <summary>Наборы данных</summary>
+      <p id="dataset-login"><a href="./login">Вход для управления наборами</a></p>
       <form id="dataset-upload">
         <label>Название набора<input id="dataset-name" maxlength="100" required></label>
-        <label>Семь CSV из папки data<input id="dataset-files" type="file" accept=".csv,text/csv" multiple required></label>
+        <label>CSV полного набора или финального фрагмента<input id="dataset-files" type="file" accept=".csv,text/csv" multiple required></label>
         <div class="actions">
           <button id="dataset-submit">Загрузить и импортировать</button>
           <button id="dataset-cancel" class="secondary" type="button" hidden>Прервать загрузку</button>
@@ -31,23 +32,16 @@
         <h2>Настройки запуска</h2>
         <label id="dataset-picker" hidden>Набор данных<select id="dataset"><option value="">Текущая история</option></select></label>
         <fieldset id="settings" disabled>
-          <label>Адрес WebSocket<input name="endpoint" required spellcheck="false"></label>
-          <label>Отправлять с<input name="from" type="datetime-local" step="1" required></label>
-          <p class="hint" id="range" role="status">Читаем диапазон дат из PostgreSQL…</p>
-          <label>Исключить водителей по ID
-            <textarea name="excludeDrivers" rows="2" spellcheck="false" aria-describedby="exclude-drivers-hint" disabled></textarea>
-          </label>
-          <p class="hint" id="exclude-drivers-hint">Перечислите ID через запятую, пробел или с новой строки.</p>
+          <label>ID водителя<input name="driverId" inputmode="numeric" pattern="[0-9]{1,19}" required></label>
+          <label>Смена<select name="shiftId" required></select></label>
+          <p class="hint" id="range" role="status">Введите ID водителя.</p>
         </fieldset>
         <fieldset id="speed-settings" disabled>
           <label>Скорость воспроизведения<input name="speed" type="number" min="0" max="10000" step="1" value="60" required></label>
           <p class="hint">1 — исходные интервалы, 60 — в 60 раз быстрее, 0 — без пауз.</p>
         </fieldset>
-        <label class="background-option">
-          <input id="background" type="checkbox"> Запустить в фоне
-        </label>
         <div class="actions">
-          <button id="start" disabled>Запустить</button>
+          <button id="start" disabled>Подготовить смену</button>
           <button id="pause" class="secondary" type="button" disabled>Пауза</button>
           <button id="stop" class="secondary" type="button" hidden>Завершить</button>
         </div>
@@ -56,13 +50,11 @@
         <div class="panel-head"><h2 id="monitor-title">Журнал симуляции</h2><span id="status" role="status">Подготовка</span></div>
         <dl class="stats">
           <div><dt>Отправлено</dt><dd id="sent">0</dd></div>
-          <div><dt>Создано</dt><dd id="accepted">0</dd></div>
-          <div><dt>Назначено водителям</dt><dd id="assigned">0</dd></div>
-          <div><dt>Отклонено</dt><dd id="rejected">0</dd></div>
+          <div><dt>Принято снимков</dt><dd id="accepted">0</dd></div>
           <div><dt>Активные смены</dt><dd id="activeShifts">0</dd></div>
         </dl>
         <ol id="journal" tabindex="0" aria-label="События симуляции"></ol>
-        <p id="empty" class="hint">Здесь появятся отправленные заказы и ответы бэкенда.</p>
+        <p id="empty" class="hint">Здесь появятся отправленные снимки и ответы бэкенда.</p>
       </section>
     </div>
   </main>

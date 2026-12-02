@@ -11,6 +11,18 @@ export const DATASET_FILES = [
 
 /** The name of a required CSV file. */
 export type DatasetFile = (typeof DATASET_FILES)[number];
+const FINAL_FILES: readonly DatasetFile[] = [
+  'orders.csv', 'feed_snapshots.csv', 'smart_notifications.csv',
+];
+
+/** Accepts the full case dataset or the three files supplied for the final. */
+export function validDatasetFiles(names: readonly string[]) {
+  return [DATASET_FILES, FINAL_FILES].some(
+    expected => expected.length === names.length &&
+      expected.every(file => names.includes(file)),
+  );
+}
+
 type DatasetState = 'uploading' | 'importing' | 'ready' | 'failed' | 'deleting';
 
 interface DatasetFileProgress {

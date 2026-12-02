@@ -6,14 +6,12 @@ import {
 } from 'node:crypto';
 import type {IncomingMessage} from 'node:http';
 
-const KEY_HASH = process.env.SIM_ACCESS_KEY_SHA256;
+const KEY_HASH = process.env.SIM_ACCESS_KEY_SHA256 || undefined;
 if (KEY_HASH !== undefined && !/^[a-f0-9]{64}$/.test(KEY_HASH)) {
   throw new Error(
     'SIM_ACCESS_KEY_SHA256 must contain a SHA-256 hash in lowercase hex',
   );
 }
-/** Whether HTTP requests require an authenticated session. */
-export const ACCESS_REQUIRED = KEY_HASH !== undefined;
 const sessionSecret = randomBytes(32);
 const SESSION_SECONDS = 12 * 60 * 60;
 const COOKIE_NAME = 'buddee_sim_session';

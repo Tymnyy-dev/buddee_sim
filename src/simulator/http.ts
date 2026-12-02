@@ -1,4 +1,4 @@
-import {randomUUID} from 'node:crypto';
+import {randomUUID, timingSafeEqual} from 'node:crypto';
 import {once} from 'node:events';
 import {readFile} from 'node:fs/promises';
 import type {IncomingMessage, ServerResponse} from 'node:http';
@@ -6,11 +6,10 @@ import {DATASET_FILES} from '../web/dataset_api.js';
 import type {BackgroundReplay, Counter, ReplayUpdate} from '../replay_api.js';
 import {
   acceptsKey,
-  ACCESS_REQUIRED,
   hasSession,
   sessionCookie,
 } from './access.js';
-import {orderRange} from './database.js';
+import {driverShifts} from './database.js';
 import {
   createDataset,
   DatasetError,
@@ -21,8 +20,9 @@ import {
   uploadPart,
   UPLOADS_ENABLED,
 } from './datasets.js';
-import {parseTime, simulate, type ReplayConfig, type Run} from './replay.js';
-import {DEFAULT_ENDPOINT, REPLAY_KEY} from './settings.js';
+import {playShift, simulate, type ReplayConfig, type Run} from './replay.js';
+import {openPublisher, prepareReplay, ReplayBusy} from './publisher.js';
+import {REPLAY_KEY} from './settings.js';
 
 interface ActiveRun extends Run {
   controller: AbortController;
@@ -75,48 +75,12 @@ function validateSpeed(speed: unknown): asserts speed is number {
   }
 }
 
-function readConfig({
-  endpoint,
-  from,
-  speed,
-  excludeDrivers = '',
-}: Record<string, unknown>): ReplayConfig {
-  const url = new URL(String(endpoint));
-  if (
-    !['ws:', 'wss:'].includes(url.protocol) ||
-    url.username ||
-    url.password ||
-    url.hash
-  ) {
-    throw new Error('Укажите корректный адрес ws:// или wss://');
+function historicalId(value: unknown): string {
+  if (typeof value !== 'string' || !/^\d{1,19}$/.test(value) ||
+      BigInt(value) < 1n || BigInt(value) > 9223372036854775807n) {
+    throw new Error('Укажите положительный числовой ID');
   }
-  if (REPLAY_KEY && url.href !== new URL(DEFAULT_ENDPOINT).href) {
-    throw new Error(
-      'Для воспроизведения назначений используйте адрес из BACKEND_WS_URL',
-    );
-  }
-  const fromTime = parseTime(from);
-  if (typeof from !== 'string' || !Number.isFinite(fromTime)) {
-    throw new Error('Укажите дату и время начала');
-  }
-  validateSpeed(speed);
-
-  if (typeof excludeDrivers !== 'string') {
-    throw new Error('Укажите ID водителей текстом');
-  }
-  const excludedDriverIds = excludeDrivers.split(/[\s,;]+/).filter(Boolean);
-  if (
-    excludedDriverIds.some(
-      id =>
-        !/^\d{1,19}$/.test(id) ||
-        BigInt(id) < 1n ||
-        BigInt(id) > 9223372036854775807n,
-    )
-  ) {
-    throw new Error('ID водителей должны быть положительными целыми числами');
-  }
-
-  return {url, from, fromTime, speed, excludedDriverIds};
+  return BigInt(value).toString();
 }
 
 async function handleLogin(request: IncomingMessage, response: ServerResponse) {
@@ -190,9 +154,12 @@ async function handleDatasets(
   const file = DATASET_FILES.find(name => name === action);
   try {
     if (path === '/api/datasets' && request.method === 'GET') {
+      const admin = hasSession(request);
+      const datasets = await listDatasets();
       json(response, 200, {
         enabled: UPLOADS_ENABLED,
-        datasets: await listDatasets(),
+        admin,
+        datasets: admin ? datasets : datasets.filter(dataset => dataset.state === 'ready'),
       });
     } else if (
       path === '/api/datasets' &&
@@ -234,6 +201,104 @@ async function handleDatasets(
   }
 }
 
+let lastStartedSelection: {id: string; runId: string} | undefined;
+
+let activeStreams = 0;
+
+async function handleReplayRequest(
+  request: IncomingMessage,
+  response: ServerResponse,
+  url: URL,
+) {
+  const token = /^Bearer ([a-f0-9]{64})$/.exec(request.headers.authorization ?? '')?.[1];
+  if (!REPLAY_KEY || !token ||
+      !timingSafeEqual(Buffer.from(token, 'hex'), Buffer.from(REPLAY_KEY, 'hex'))) {
+    response.writeHead(401).end();
+    return;
+  }
+  if (request.method !== 'GET') {
+    response.writeHead(405).end();
+    return;
+  }
+  if (activeStreams >= 16) {
+    response.writeHead(503).end();
+    return;
+  }
+  activeStreams++;
+  const controller = new AbortController();
+  const {signal} = controller;
+  response.once('close', () => controller.abort());
+  let lease: Awaited<ReturnType<typeof leaseDataset>> | undefined;
+  try {
+    const dataset = url.searchParams.get('dataset');
+    if (dataset) lease = await leaseDataset(dataset);
+    const requestedDriver = url.searchParams.get('driverId');
+    const requestedShift = url.searchParams.get('shiftId');
+    let driverId: string | null;
+    let shiftId: string | undefined;
+    const page = Number(url.searchParams.get('page') ?? 0);
+    const speed = Number(url.searchParams.get('speed') ?? 1);
+    try {
+      driverId = requestedDriver === null ? null : historicalId(requestedDriver);
+      shiftId = requestedShift === null ? undefined : historicalId(requestedShift);
+      if (!Number.isInteger(page) || page < 0 || page > 2000) throw new Error();
+      if (shiftId && (!driverId || ![1, 10, 60].includes(speed))) throw new Error();
+    } catch {
+      throw new DatasetError(400, 'Некорректные параметры смены');
+    }
+    if (!shiftId) {
+      const shifts = await driverShifts(driverId, lease?.schema, undefined, page);
+      const datasets = dataset ? undefined : (await listDatasets())
+        .filter(item => item.state === 'ready').map(({id, name}) => ({id, name}));
+      json(response, 200, {shifts: shifts.slice(0, 50), more: shifts.length > 50, datasets});
+      return;
+    }
+    if (!driverId) throw new DatasetError(400, 'Укажите водителя');
+    const [shift] = await driverShifts(driverId, lease?.schema, shiftId);
+    if (!shift) throw new DatasetError(404, 'Смена недоступна');
+    signal.throwIfAborted();
+    response.writeHead(200, {
+      'Content-Type': 'application/x-ndjson; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Accel-Buffering': 'no',
+    });
+    response.flushHeaders();
+    const heartbeat = setInterval(() => {
+      if (!response.writableNeedDrain) response.write('\n');
+    }, 15000);
+    try {
+      const run = {speed, changed: new AbortController(), pauseRequested: false};
+      const full = url.searchParams.get('format') === 'events';
+      await playShift({driverId, shift, datasetSchema: lease?.schema}, run,
+        async () => {}, async (time, event) => {
+          if (!full && event.type !== 'feed_snapshot') return;
+          const frame = full ? {type: 'replay_event', event} : {
+            type: 'snapshot', snapshot: {...event.data, replay_ts: time.replace('T', ' ')},
+          };
+          if (!response.write(JSON.stringify(frame) + '\n')) {
+            await once(response, 'drain', {signal});
+          }
+        }, signal);
+      signal.throwIfAborted();
+      response.end('{"type":"done"}\n');
+    } finally {
+      clearInterval(heartbeat);
+    }
+  } catch (error) {
+    if (signal.aborted) return;
+    if (response.headersSent) {
+      response.end('{"type":"error"}\n');
+    } else {
+      json(response, error instanceof DatasetError ? error.status : 500, {
+        message: error instanceof DatasetError ? error.message : 'Не удалось загрузить смену',
+      });
+    }
+  } finally {
+    activeStreams--;
+    lease?.release();
+  }
+}
+
 /** Handles simulator API requests and serves the web UI. */
 export async function handle(
   request: IncomingMessage,
@@ -241,39 +306,41 @@ export async function handle(
 ) {
   const url = new URL(request.url ?? '/', 'http://localhost');
   const path = url.pathname;
-  if (ACCESS_REQUIRED) {
-    response.setHeader('Cache-Control', 'no-store');
-    if (
-      path === '/login' &&
-      (request.method === 'GET' || request.method === 'POST')
-    ) {
-      await handleLogin(request, response);
-      return;
-    }
-    if (!hasSession(request)) {
-      if (request.method === 'GET' && path === '/') {
-        response
-          .writeHead(303, {Location: './login', 'Cache-Control': 'no-store'})
-          .end();
-      } else {
-        response.writeHead(401, {'Cache-Control': 'no-store'}).end();
-      }
-      return;
-    }
+  if (path === '/internal/replay') {
+    await handleReplayRequest(request, response, url);
+    return;
+  }
+  if (path === '/login' && (request.method === 'GET' || request.method === 'POST')) {
+    await handleLogin(request, response);
+    return;
   }
 
   if (path === '/api/datasets' || path.startsWith('/api/datasets/')) {
+    if (request.method !== 'GET' && !hasSession(request)) {
+      response.writeHead(401, {'Cache-Control': 'no-store'}).end();
+      return;
+    }
     await handleDatasets(request, response, path);
     return;
   }
-  if (request.method === 'GET' && path === '/api/orders-range') {
+  if (request.method === 'GET' && path === '/api/shifts') {
     let lease: Awaited<ReturnType<typeof leaseDataset>> | undefined;
     try {
       const id = url.searchParams.get('dataset');
       if (id) {
         lease = await leaseDataset(id);
       }
-      const range = await orderRange(lease?.schema);
+      const driver = url.searchParams.get('driverId');
+      let driverId: string | undefined;
+      if (driver !== null) {
+        try {
+          driverId = historicalId(driver);
+        } catch (error) {
+          throw new DatasetError(400, errorMessage(error));
+        }
+      }
+      const shifts = driverId ? await driverShifts(driverId, lease?.schema) : [];
+      const range = {shifts, replayEnabled: Boolean(REPLAY_KEY)};
       response
         .writeHead(200, {'Content-Type': 'application/json; charset=utf-8'})
         .end(JSON.stringify(range));
@@ -282,7 +349,7 @@ export async function handle(
         message:
           error instanceof DatasetError
             ? error.message
-            : `Не удалось прочитать заказы из PostgreSQL: ${errorMessage(error)}`,
+            : `Не удалось прочитать смены из PostgreSQL: ${errorMessage(error)}`,
       });
     } finally {
       lease?.release();
@@ -324,8 +391,16 @@ export async function handle(
     return;
   }
 
+  if (path === '/api/prepare' && request.method === 'GET') {
+    const id = url.searchParams.get('id');
+    const started = lastStartedSelection;
+    response.setHeader('Cache-Control', 'no-store');
+    json(response, 200, {runId: started && started.id === id ? started.runId : undefined});
+    return;
+  }
+
   const control = /^\/api\/run\/([a-f0-9-]{36})\/(pause|resume|stop)$/.exec(path);
-  if (request.method !== 'POST' || (path !== '/api/run' && !control)) {
+  if (request.method !== 'POST' || (path !== '/api/run' && path !== '/api/prepare' && !control)) {
     response.writeHead(404).end();
     return;
   }
@@ -374,23 +449,47 @@ export async function handle(
     return;
   }
 
+  const preparing = path === '/api/prepare';
+  if (!preparing && (!REPLAY_KEY || request.headers.authorization !== `Bearer ${REPLAY_KEY}`)) {
+    response.writeHead(401).end();
+    return;
+  }
   const controller = new AbortController();
 
-  let config;
+  let config: ReplayConfig;
+  let selectionId: string | undefined;
   let lease: Awaited<ReturnType<typeof leaseDataset>> | undefined;
   try {
     const input = await readJson(request);
-    config = readConfig(input);
-    config.background = input.background === true;
+    const driverId = historicalId(input.driverId);
+    const shiftId = historicalId(input.shiftId);
+    const {speed} = input;
+    validateSpeed(speed);
     if (input.dataset !== undefined && input.dataset !== '') {
       if (typeof input.dataset !== 'string') {
         throw new DatasetError(400, 'Некорректный набор');
       }
       lease = await leaseDataset(input.dataset);
-      config.datasetSchema = lease.schema;
+
     }
+    const [shift] = await driverShifts(driverId, lease?.schema, shiftId);
+    if (!shift) throw new DatasetError(400, 'Смена этого водителя недоступна');
+    if (preparing) {
+      const id = randomUUID();
+      await prepareReplay({id, driverId, shiftId, start: shift.start,
+        speed, dataset: input.dataset || undefined}, controller.signal);
+      lease?.release();
+      json(response, 200, {id});
+      return;
+    }
+    selectionId = typeof input.selectionId === 'string' ? input.selectionId : undefined;
+    config = {
+      driverId, shift, speed,
+      datasetSchema: lease?.schema, background: input.background === true,
+    };
   } catch (error) {
-    json(response, error instanceof DatasetError ? error.status : 400, {
+    lease?.release();
+    json(response, error instanceof ReplayBusy ? 409 : error instanceof DatasetError ? error.status : 400, {
       message: errorMessage(error),
     });
     return;
@@ -400,6 +499,29 @@ export async function handle(
     lease?.release();
     return;
   }
+  response.once('close', () => {
+    if (!config.background || !response.writableFinished) controller.abort();
+  });
+  let publisher: Awaited<ReturnType<typeof openPublisher>>;
+  try {
+    publisher = await openPublisher(config.driverId, config.shift.id, controller.signal);
+  } catch (error) {
+    lease?.release();
+    if (!response.destroyed) {
+      json(response, error instanceof ReplayBusy ? 409 : 502, {message: errorMessage(error)});
+    }
+    return;
+  }
+  const playbackSignal = AbortSignal.any([controller.signal, publisher.disconnected]);
+  async function cleanup() {
+    try {
+      await publisher.close(controller.signal.aborted);
+    } catch {
+      // Closing the connection also releases the shared channel.
+    }
+    lease?.release();
+  }
+
   const runId = randomUUID();
   const run: ActiveRun = {
     controller,
@@ -416,6 +538,7 @@ export async function handle(
       speed: config.speed,
     };
     backgroundRuns.set(runId, snapshot);
+    if (selectionId) lastStartedSelection = {id: selectionId, runId};
     response.setHeader('Cache-Control', 'no-store');
     json(response, 202, {id: runId});
 
@@ -449,26 +572,26 @@ export async function handle(
         run,
         async event => {
           controller.signal.throwIfAborted();
+          await publisher.publish(event);
           record(event);
         },
-        controller.signal,
+        playbackSignal,
       );
     } catch (error) {
       record(controller.signal.aborted
         ? {
             event: 'stop',
-            message: 'Запуск остановлен. Созданные заказы остались на бэкенде.',
+            message: 'Воспроизведение остановлено.',
           }
         : {event: 'error', message: errorMessage(error)});
     } finally {
       runs.delete(runId);
-      lease?.release();
+      await cleanup();
       setTimeout(() => backgroundRuns.delete(runId), RESULT_RETENTION_MS).unref();
     }
     return;
   }
 
-  response.once('close', () => controller.abort());
   response.writeHead(200, {
     'Content-Type': 'application/x-ndjson; charset=utf-8',
     'X-Replay-Run': runId,
@@ -484,7 +607,10 @@ export async function handle(
   }
 
   try {
-    await simulate(config, run, publish, controller.signal);
+    await simulate(config, run, async event => {
+      await publisher.publish(event);
+      await publish(event);
+    }, playbackSignal);
   } catch (error) {
     if (!controller.signal.aborted) {
       response.write(
@@ -493,7 +619,7 @@ export async function handle(
     }
   } finally {
     runs.delete(runId);
-    lease?.release();
+    await cleanup();
     response.end();
   }
 }

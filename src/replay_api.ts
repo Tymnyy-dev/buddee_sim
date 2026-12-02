@@ -25,22 +25,49 @@ type JournalEvent =
 /** A replay journal entry with any updated counters. */
 export type ReplayUpdate = Partial<Record<Counter, number>> & {
   message: string;
+  snapshot?: FeedSnapshot;
+  replayEvent?: ReplayEvent;
 } & (
     | {event: JournalEvent; time?: string}
     | {event: 'paused'; time: string}
     | {event: 'resumed'; time: string; speed: number}
   );
 
-/** Order date bounds, or null bounds when there are no orders. */
-export type OrderDates =
-  | {first: string; last: string}
-  | {first: null; last: null};
+/** Source snapshot and the compatible order projection for display. */
+export interface FeedSnapshot {
+  row_id: string;
+  driver_id: string;
+  shift_id: string;
+  source_ts: string;
+  order_ids: Array<string | null> | null;
+  pickup_m: Array<number | null> | null;
+  driver_zone: string | null;
+  radius_m: number | null;
+  orders: Record<string, unknown>[];
+}
 
-/** Order date bounds and the backend settings used by the UI. */
-export type OrdersRange = OrderDates & {
-  endpoint: string;
-  replayDrivers: boolean;
-};
+/** One timestamped record in the historical shift timeline. */
+export type ReplayEvent = {
+  source_ts: string;
+  row_id: string;
+  driver_id: string;
+  shift_id: string;
+} & (
+  | {type: 'feed_snapshot'; data: FeedSnapshot}
+  | {
+    type: 'shift_start' | 'shift_end' | 'notification' | 'notification_reaction' |
+      'bid' | 'driver_selected' | 'trip_completed' | 'trip_cancelled';
+    data: Record<string, unknown>;
+  }
+);
+
+/** Local time boundaries and ID for a selectable shift. */
+export interface ReplayShift {
+  id: string;
+  driverId: string;
+  start: string;
+  end: string;
+}
 
 /** Current state and retained journal of a background replay. */
 export interface BackgroundReplay {

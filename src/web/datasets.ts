@@ -1,6 +1,7 @@
 import {
   DATASET_FILES,
   UPLOAD_CHUNK_BYTES,
+  validDatasetFiles,
   type Dataset,
 } from './dataset_api.js';
 
@@ -25,6 +26,7 @@ const STATES: Record<Dataset['state'], string> = {
   deleting: 'Удаляется',
 };
 let controller: AbortController | undefined;
+let admin = false;
 let current: Dataset[] = [];
 let resume: Dataset | undefined;
 let poll: number | undefined;
@@ -99,7 +101,7 @@ function render() {
     const complete = Object.values(dataset.files).every(
       file => file.uploaded === file.size,
     );
-    if (dataset.state === 'uploading' && !complete) {
+    if (admin && dataset.state === 'uploading' && !complete) {
       action(row, 'Продолжить загрузку', () => {
         if (controller) {
           return;
@@ -108,13 +110,13 @@ function render() {
         nameInput.value = dataset.name;
         nameInput.readOnly = true;
         fileInput.value = '';
-        status.textContent = 'Выберите те же семь CSV.';
+        status.textContent = 'Выберите те же CSV.';
         cancel.hidden = false;
         fileInput.focus();
       });
     }
     if (
-      complete &&
+      admin && complete &&
       (dataset.state === 'uploading' || dataset.state === 'failed')
     ) {
       action(
@@ -123,7 +125,7 @@ function render() {
         () => beginImport(dataset.id),
       );
     }
-    if (dataset.state !== 'importing') {
+    if (admin && dataset.state !== 'importing') {
       action(row, 'Удалить', async () => {
         if (!window.confirm(`Удалить набор «${dataset.name}»?`)) {
           return;
@@ -142,8 +144,11 @@ function render() {
 /** Refreshes the dataset picker and polls while an import is running. */
 export async function refreshDatasets() {
   window.clearTimeout(poll);
-  const data: {enabled: boolean; datasets: Dataset[]} = await request();
+  const data: {enabled: boolean; admin?: boolean; datasets: Dataset[]} = await request();
   current = data.datasets;
+  admin = data.admin === true;
+  form.hidden = !admin;
+  section.querySelector<HTMLElement>('#dataset-login')!.hidden = admin;
   section.hidden = !data.enabled;
   picker.hidden = !data.enabled;
   render();
@@ -180,11 +185,8 @@ form.onsubmit = async event => {
   const files = new Map(
     Array.from(fileInput.files ?? [], file => [file.name, file]),
   );
-  if (
-    fileInput.files?.length !== DATASET_FILES.length ||
-    !DATASET_FILES.every(file => files.has(file))
-  ) {
-    status.textContent = 'Выберите все семь CSV с исходными именами.';
+  if (!validDatasetFiles(Array.from(files.keys()))) {
+    status.textContent = 'Выберите семь CSV полного набора или три CSV финального фрагмента.';
     return;
   }
   const manifest = Object.fromEntries(
@@ -198,8 +200,8 @@ form.onsubmit = async event => {
     resumedDataset &&
     DATASET_FILES.some(
       file =>
-        resumedDataset.files[file].size !== manifest[file].size ||
-        resumedDataset.files[file].modified !== manifest[file].modified,
+        resumedDataset.files[file].size !== (manifest[file]?.size ?? 0) ||
+        resumedDataset.files[file].modified !== (manifest[file]?.modified ?? 0),
     )
   ) {
     status.textContent =
@@ -228,8 +230,8 @@ form.onsubmit = async event => {
     resume = dataset;
     for (const file of DATASET_FILES) {
       let failures = 0;
-      // Every required file was checked before starting the upload.
-      const blob = files.get(file)!;
+      const blob = files.get(file);
+      if (!blob) continue;
       while (dataset.files[file].uploaded < blob.size) {
         const offset = dataset.files[file].uploaded;
         progress.value = Object.values(dataset.files).reduce(
