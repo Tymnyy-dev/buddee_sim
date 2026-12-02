@@ -29,6 +29,7 @@ interface ActiveRun extends Run {
 }
 
 const runs = new Map<string, ActiveRun>();
+const runsByDriver = new Map<string, string>();
 const backgroundRuns = new Map<string, BackgroundReplay>();
 const COUNTERS: readonly Counter[] = [
   'sent', 'accepted', 'assigned', 'rejected', 'activeShifts',
@@ -400,7 +401,8 @@ export async function handle(
   }
 
   const control = /^\/api\/run\/([a-f0-9-]{36})\/(pause|resume|stop)$/.exec(path);
-  if (request.method !== 'POST' || (path !== '/api/run' && path !== '/api/prepare' && !control)) {
+  if (request.method !== 'POST' ||
+      (path !== '/api/run' && path !== '/api/prepare' && path !== '/api/stop' && !control)) {
     response.writeHead(404).end();
     return;
   }
@@ -446,6 +448,25 @@ export async function handle(
       previous.abort();
     }
     response.writeHead(204).end();
+    return;
+  }
+
+  if (path === '/api/stop') {
+    if (!REPLAY_KEY || request.headers.authorization !== `Bearer ${REPLAY_KEY}`) {
+      response.writeHead(401).end();
+      return;
+    }
+    try {
+      const input = await readJson(request);
+      // Without driverId every active run is stopped: the simulator plays one driver at a time.
+      const ids = input.driverId === undefined
+        ? [...runs.keys()]
+        : [runsByDriver.get(historicalId(input.driverId))];
+      for (const id of ids) if (id) runs.get(id)?.controller.abort();
+      response.writeHead(204).end();
+    } catch (error) {
+      json(response, 400, {message: errorMessage(error)});
+    }
     return;
   }
 
@@ -530,6 +551,7 @@ export async function handle(
     changed: new AbortController(),
   };
   runs.set(runId, run);
+  runsByDriver.set(config.driverId, runId);
   if (config.background) {
     const snapshot: BackgroundReplay = {
       offset: 0,
@@ -586,6 +608,7 @@ export async function handle(
         : {event: 'error', message: errorMessage(error)});
     } finally {
       runs.delete(runId);
+      if (runsByDriver.get(config.driverId) === runId) runsByDriver.delete(config.driverId);
       await cleanup();
       setTimeout(() => backgroundRuns.delete(runId), RESULT_RETENTION_MS).unref();
     }
@@ -619,6 +642,7 @@ export async function handle(
     }
   } finally {
     runs.delete(runId);
+    if (runsByDriver.get(config.driverId) === runId) runsByDriver.delete(config.driverId);
     await cleanup();
     response.end();
   }
