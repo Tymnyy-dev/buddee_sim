@@ -203,7 +203,10 @@ def main():
         if args.replay_reader:
             if not re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", args.replay_reader):
                 raise ValueError("Invalid replay reader role")
-            missing = set(TABLES) - files.keys()
+            # A full dataset has every table; the final bundle has only the
+            # three files in REQUIRED, and the other tables stay empty.
+            expected = set(REQUIRED) if files.keys() == REQUIRED.keys() else set(TABLES)
+            missing = expected - files.keys()
             if missing:
                 raise ValueError("Missing CSV files: " + ", ".join(sorted(missing)))
         counts = import_data(command, args.schema, files, args.replay_reader)
