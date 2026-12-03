@@ -9,6 +9,7 @@ services:
       REPLAY_DATABASE_URL: "postgresql://${DB_USER:-buddee_sim}:${DB_PASSWORD:?Set DB_PASSWORD in .env}@postgres:5432/buddee_sim"
       DATASET_IMPORT_DATABASE_URL: "${DATASET_IMPORT_DATABASE_URL:-}"
       DATASET_REPLAY_READER: "${DB_USER:-buddee_sim}"
+      DATASET_MIN_FREE_BYTES: "${DATASET_MIN_FREE_BYTES:-}"
       REPLAY_SCHEMA: "${REPLAY_SCHEMA:-buddee}"
     ports:
       - "127.0.0.1:${SIM_PORT:-8090}:8090"
